@@ -90,6 +90,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--partial-exit-pct", type=float, default=25)
     parser.add_argument("--full-target-pct", type=float, default=55)
     parser.add_argument("--sl-change-pct", type=float, default=27)
+    parser.add_argument("--adverse-exit-minutes", type=int, default=150)
+    parser.add_argument("--num-lots", type=int, default=1)
+    parser.add_argument("--lot-size", type=int, default=None)
+    parser.add_argument(
+        "--expiry-day-mode",
+        choices=["all", "exclude", "only"],
+        default="all",
+        help="Trade all days, exclude expiry days, or trade only expiry days.",
+    )
     parser.add_argument("--brokerage-per-order", type=float, default=20)
     parser.add_argument("--exchange-txn-rate", type=float, default=0.0003553)
     parser.add_argument("--sebi-rate", type=float, default=0.000001)
@@ -150,12 +159,25 @@ def get_option_series(chain: pd.DataFrame, side: str, strike: int, start_ts: pd.
         & (chain["strike"] == strike)
         & (chain["timestamp_ist"] >= start_ts)
         & (chain["timestamp_ist"].dt.time <= end_time)
-    ][["timestamp_ist", "close"]].sort_values("timestamp_ist")
+    ][["timestamp_ist", "open", "high", "low", "close"]].sort_values("timestamp_ist")
     return rows
+
+
+def should_trade_for_expiry_mode(day: dt.date, expiry: dt.date, args: argparse.Namespace) -> bool:
+    mode = getattr(args, "expiry_day_mode", "all")
+    is_expiry_day = day == expiry
+    if mode == "exclude":
+        return not is_expiry_day
+    if mode == "only":
+        return is_expiry_day
+    return True
 
 
 def backtest(args: argparse.Namespace) -> list[BuyTrade]:
     cfg = config_from_args(args)
+    num_lots = max(1, int(getattr(args, "num_lots", 1)))
+    explicit_lot_size = getattr(args, "lot_size", None)
+    lot_size = int(explicit_lot_size) if explicit_lot_size else num_lots * LOT_SIZE_NIFTY
     start = dt.date.fromisoformat(args.start_date)
     end = dt.date.fromisoformat(args.end_date)
     signals = load_spot_signals(Path(args.spot_file), start, end)
@@ -183,6 +205,8 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
             continue
 
         for day, day_df in segment_df.groupby("trade_date"):
+            if not should_trade_for_expiry_mode(day, expiry, args):
+                continue
             day_signals = signal_frame[signal_frame.index.date == day]
             if day_signals.empty:
                 continue
@@ -230,6 +254,8 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
                 change_sl_price = entry_price * (1 + cfg.sl_change_pct / 100)
                 trailing_stop = stop_price
                 partial_taken = False
+                adverse_exit_minutes = int(getattr(args, "adverse_exit_minutes", 150))
+                adverse_exit_ts = entry_row["timestamp_ist"] + pd.Timedelta(minutes=adverse_exit_minutes)
 
                 exit_row = series.iloc[-1]
                 exit_reason = "time_exit"
@@ -238,28 +264,52 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
                 partial_exit_ts = None
 
                 for _, opt_row in series.iterrows():
-                    price = float(opt_row["close"])
-                    if price >= change_sl_price:
+                    bar_high = float(opt_row["high"])
+                    bar_low = float(opt_row["low"])
+
+                    if bar_high >= change_sl_price:
                         trailing_stop = entry_price
-                    if not partial_taken and price >= partial_price:
+                    if not partial_taken and bar_high >= partial_price:
                         partial_taken = True
-                        exit_qty_1 = LOT_SIZE_NIFTY // 2
-                        partial_exit_price = apply_slippage(price, "sell", args.slippage_per_unit)
+                        exit_qty_1 = lot_size // 2
+                        partial_exit_price = apply_slippage(partial_price, "sell", args.slippage_per_unit)
                         partial_exit_ts = opt_row["timestamp_ist"]
-                    if price >= target_price:
-                        exit_row = opt_row
-                        exit_reason = "full_target"
-                        break
-                    if price <= trailing_stop:
+
+                    stop_hit = bar_low <= trailing_stop
+                    target_hit = bar_high >= target_price
+                    adverse_time_hit = (
+                        adverse_exit_minutes > 0
+                        and opt_row["timestamp_ist"] >= adverse_exit_ts
+                        and float(opt_row["close"]) <= entry_price
+                    )
+                    if stop_hit and target_hit:
+                        # Conservative same-candle assumption: adverse move first.
                         exit_row = opt_row
                         exit_reason = "stop_loss" if trailing_stop < entry_price else "breakeven_stop"
                         break
+                    if stop_hit:
+                        exit_row = opt_row
+                        exit_reason = "stop_loss" if trailing_stop < entry_price else "breakeven_stop"
+                        break
+                    if target_hit:
+                        exit_row = opt_row
+                        exit_reason = "full_target"
+                        break
+                    if adverse_time_hit:
+                        exit_row = opt_row
+                        exit_reason = "adverse_time_exit"
+                        break
 
-                exit_price = apply_slippage(float(exit_row["close"]), "sell", args.slippage_per_unit)
-                remaining_qty = LOT_SIZE_NIFTY - exit_qty_1
+                if exit_reason in {"stop_loss", "breakeven_stop"}:
+                    exit_price = apply_slippage(trailing_stop, "sell", args.slippage_per_unit)
+                elif exit_reason == "full_target":
+                    exit_price = apply_slippage(target_price, "sell", args.slippage_per_unit)
+                else:
+                    exit_price = apply_slippage(float(exit_row["close"]), "sell", args.slippage_per_unit)
+                remaining_qty = lot_size - exit_qty_1
                 gross_pnl_total = 0.0
                 executions = [
-                    {"ts": entry_row["timestamp_ist"], "action": "buy", "price": entry_price, "qty": LOT_SIZE_NIFTY, "leg": "long"},
+                    {"ts": entry_row["timestamp_ist"], "action": "buy", "price": entry_price, "qty": lot_size, "leg": "long"},
                 ]
                 if partial_taken and exit_qty_1 > 0:
                     gross_pnl_total += (partial_exit_price - entry_price) * exit_qty_1
@@ -294,8 +344,8 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
                         short_exit=0.0,
                         long_exit=exit_price,
                         credit=-entry_price,
-                        gross_pnl_per_unit=gross_pnl_total / LOT_SIZE_NIFTY,
-                        charges_per_unit=charges["total_charges"] / LOT_SIZE_NIFTY,
+                        gross_pnl_per_unit=gross_pnl_total / lot_size,
+                        charges_per_unit=charges["total_charges"] / lot_size,
                         brokerage_total=charges["brokerage_total"],
                         stt_total=charges["stt_total"],
                         exchange_txn_total=charges["exchange_txn_total"],
@@ -303,7 +353,7 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
                         stamp_total=charges["stamp_total"],
                         gst_total=charges["gst_total"],
                         total_charges=charges["total_charges"],
-                        pnl_per_unit=net_pnl_lot / LOT_SIZE_NIFTY,
+                        pnl_per_unit=net_pnl_lot / lot_size,
                         pnl_lot=net_pnl_lot,
                         exit_reason=exit_reason,
                         rolled=False,

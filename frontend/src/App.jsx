@@ -7,6 +7,7 @@ const defaults = {
   spot_file: "data/processed/nifty_spot_1min.parquet",
   start_date: "2024-10-01",
   end_date: "2026-03-24",
+  expiry_day_mode: "all",
   entry_start: "09:45",
   entry_end: "10:30",
   exit_time: "15:15",
@@ -20,6 +21,7 @@ const defaults = {
   roll_distance_strikes: 1,
   brokerage_per_order: 20,
   slippage_per_unit: 0.5,
+  num_lots: 1,
   trade_side: "Both",
   max_trades_per_day: 2,
   cooldown_bars: 6,
@@ -45,6 +47,7 @@ const defaults = {
   partial_exit_pct: 25,
   full_target_pct: 55,
   sl_change_pct: 27,
+  adverse_exit_minutes: 150,
   preview_limit: 600
 };
 
@@ -160,12 +163,29 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
+  const [settingsName, setSettingsName] = useState("");
+  const [savedSettings, setSavedSettings] = useState([]);
+  const [selectedSetting, setSelectedSetting] = useState("");
 
   useEffect(() => {
     fetch("/api/health")
       .then((res) => res.json())
       .then(() => setHealth("API connected"))
       .catch(() => setHealth("API offline"));
+  }, []);
+
+  async function refreshSettings() {
+    try {
+      const response = await fetch("/api/strategy-settings");
+      const payload = await response.json();
+      setSavedSettings(payload.items || []);
+    } catch {
+      setSavedSettings([]);
+    }
+  }
+
+  useEffect(() => {
+    refreshSettings();
   }, []);
 
   async function runBacktest() {
@@ -186,12 +206,50 @@ function App() {
     }
   }
 
+  async function saveCurrentSettings() {
+    const name = settingsName.trim();
+    if (!name) {
+      setError("Enter a strategy setting name before saving.");
+      return;
+    }
+    setError("");
+    const response = await fetch("/api/strategy-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, settings: form })
+    });
+    const payload = await response.json();
+    if (!response.ok) {
+      setError(payload.error || "Could not save strategy settings.");
+      return;
+    }
+    setSelectedSetting(payload.slug);
+    await refreshSettings();
+  }
+
+  async function loadSelectedSettings(slug) {
+    setSelectedSetting(slug);
+    if (!slug) return;
+    setError("");
+    const response = await fetch(`/api/strategy-settings/${encodeURIComponent(slug)}`);
+    const payload = await response.json();
+    if (!response.ok) {
+      setError(payload.error || "Could not load strategy settings.");
+      return;
+    }
+    setForm({ ...defaults, ...payload.settings });
+    setSettingsName(payload.name || slug);
+  }
+
   const summary = result?.summary || {};
   const exitRows = Object.entries(result?.exit_reason_counts || {});
   const trades = result?.trades_preview || [];
   const isZlemaBuy = form.strategy === "zlema_buy";
   const resultStrategy = result?.params?.strategy || form.strategy;
   const strategyLabel = resultStrategy === "zlema_buy" ? "ZLEMA option buying report" : "Credit spread report";
+  const baseLotSize = 65;
+  const effectiveLotSize = Number(result?.params?.lot_size || (Number(form.num_lots || 1) * baseLotSize));
+  const capital = result?.capital_required || {};
 
   return (
     <main className="terminal">
@@ -216,6 +274,12 @@ function App() {
             </SelectField>
             <Field label="Start" value={form.start_date} onChange={(v) => updateForm(setForm, "start_date", v)} />
             <Field label="End" value={form.end_date} onChange={(v) => updateForm(setForm, "end_date", v)} />
+            <Field label="No. of Lots" value={form.num_lots} onChange={(v) => updateForm(setForm, "num_lots", v)} />
+            <SelectField label="Expiry Days" value={form.expiry_day_mode} onChange={(v) => updateForm(setForm, "expiry_day_mode", v)}>
+              <option value="all">All trading days</option>
+              <option value="exclude">Exclude expiry days</option>
+              <option value="only">Only expiry days</option>
+            </SelectField>
             {!isZlemaBuy ? (
               <>
                 <Field label="Entry From" value={form.entry_start} onChange={(v) => updateForm(setForm, "entry_start", v)} />
@@ -329,6 +393,7 @@ function App() {
               <Field label="Partial Exit %" value={form.partial_exit_pct} onChange={(v) => updateForm(setForm, "partial_exit_pct", v)} />
               <Field label="Full Target %" value={form.full_target_pct} onChange={(v) => updateForm(setForm, "full_target_pct", v)} />
               <Field label="Move SL After %" value={form.sl_change_pct} onChange={(v) => updateForm(setForm, "sl_change_pct", v)} />
+              <Field label="Adverse Exit Min" value={form.adverse_exit_minutes} onChange={(v) => updateForm(setForm, "adverse_exit_minutes", v)} />
               <Field label="Slippage" value={form.slippage_per_unit} onChange={(v) => updateForm(setForm, "slippage_per_unit", v)} />
               <Field label="Brokerage" value={form.brokerage_per_order} onChange={(v) => updateForm(setForm, "brokerage_per_order", v)} />
             </div>
@@ -356,6 +421,27 @@ function App() {
             {loading ? "Running backtest..." : "Run Backtest"}
           </button>
         </section>
+
+        <section className="builder-section">
+          <div className="section-title">
+            <span>{isZlemaBuy ? "05" : "04"}</span>
+            <h2>Saved Settings</h2>
+          </div>
+          <div className="field-grid">
+            <Field label="Setting Name" value={settingsName} onChange={setSettingsName} />
+            <SelectField label="Load Setting" value={selectedSetting} onChange={loadSelectedSettings}>
+              <option value="">Select saved setting</option>
+              {savedSettings.map((item) => (
+                <option value={item.slug} key={item.slug}>
+                  {item.name}
+                </option>
+              ))}
+            </SelectField>
+          </div>
+          <button className="secondary-button" type="button" onClick={saveCurrentSettings}>
+            Save Current Settings
+          </button>
+        </section>
       </aside>
 
       <section className="analysis">
@@ -379,6 +465,10 @@ function App() {
               <Metric label="Best Trade" value={fmtMoney(result.best_trade)} accent="positive" />
               <Metric label="Worst Trade" value={fmtMoney(result.worst_trade)} accent="negative" />
               <Metric label="Trades" value={summary.trades} />
+              <Metric label="Est. Avg Capital" value={fmtMoney(capital.avg_per_trade)} />
+              <Metric label="Est. Max Capital" value={fmtMoney(capital.max_per_trade)} />
+              <Metric label="Rec. Capital (15% buffer)" value={fmtMoney(capital.recommended_with_buffer)} />
+              <Metric label="Effective Qty" value={effectiveLotSize} />
             </div>
 
             <div className="chart-grid">
@@ -465,7 +555,7 @@ function App() {
                           <td>{trade.expiry}</td>
                           <td>{isLong ? trade.long_strike : `${trade.short_strike}/${trade.long_strike}`}</td>
                           <td>{isLong ? `Debit ${fmtNumber(Math.abs(trade.credit))}` : `Credit ${fmtNumber(trade.credit)}`}</td>
-                          <td className={tone(trade.gross_pnl_per_unit)}>{fmtMoney(trade.gross_pnl_per_unit * 65)}</td>
+                          <td className={tone(trade.gross_pnl_per_unit)}>{fmtMoney(trade.gross_pnl_per_unit * effectiveLotSize)}</td>
                           <td className="negative">{fmtMoney(trade.total_charges)}</td>
                           <td className={tone(trade.pnl_lot)}>{fmtMoney(trade.pnl_lot)}</td>
                           <td>{trade.exit_reason}</td>

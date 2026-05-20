@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -14,6 +15,7 @@ from flask_cors import CORS
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / "scripts"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
+STRATEGY_SETTINGS_DIR = ROOT / "data" / "strategy_settings"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -34,7 +36,16 @@ def to_bool(value) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def setting_slug(name: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", name.strip()).strip("-._")
+    if not slug:
+        raise ValueError("Strategy setting name cannot be empty.")
+    return slug[:80]
+
+
 def build_backtest_args(payload: dict) -> argparse.Namespace:
+    num_lots = max(1, int(payload.get("num_lots", 1)))
+    lot_size = num_lots * bt.LOT_SIZE_NIFTY
     return argparse.Namespace(
         data_dir=payload.get("data_dir", "data/processed/nifty_options_parquet"),
         start_date=payload.get("start_date", "2024-10-01"),
@@ -61,6 +72,9 @@ def build_backtest_args(payload: dict) -> argparse.Namespace:
         date_cache_dir=payload.get("date_cache_dir", "data/cache/nifty_options_by_trade_date"),
         rebuild_date_cache=to_bool(payload.get("rebuild_date_cache", False)),
         signal_scope=payload.get("signal_scope", "spot"),
+        expiry_day_mode=payload.get("expiry_day_mode", "all"),
+        num_lots=num_lots,
+        lot_size=lot_size,
         out_trades="",
         out_summary="",
     )
@@ -76,7 +90,19 @@ def run_backtest(args: argparse.Namespace):
     return bt.backtest_nearest_expiry_signal(args)
 
 
-def serialize_trades(trades: list[bt.Trade], limit: int = 500) -> dict:
+def estimate_trade_capital(trade: dict, lot_size: int) -> float:
+    side = str(trade.get("side", ""))
+    charges = float(trade.get("total_charges", 0.0) or 0.0)
+    if side.startswith("long_"):
+        debit_per_unit = abs(float(trade.get("credit", 0.0) or 0.0))
+        return max(0.0, debit_per_unit * lot_size + charges)
+    width = abs(int(trade.get("short_strike", 0) or 0) - int(trade.get("long_strike", 0) or 0))
+    credit = float(trade.get("credit", 0.0) or 0.0)
+    max_loss_per_unit = max(0.0, width - credit)
+    return max_loss_per_unit * lot_size + charges
+
+
+def serialize_trades(trades: list[bt.Trade], lot_size: int, limit: int = 500) -> dict:
     trade_dicts = [t.__dict__ for t in trades]
     df = pd.DataFrame(trade_dicts) if trade_dicts else pd.DataFrame()
     exit_reason_counts = Counter()
@@ -87,6 +113,7 @@ def serialize_trades(trades: list[bt.Trade], limit: int = 500) -> dict:
     charges_total = 0.0
     best_trade = None
     worst_trade = None
+    capital_required = {}
 
     if not df.empty:
         exit_reason_counts = Counter(df["exit_reason"])
@@ -118,10 +145,20 @@ def serialize_trades(trades: list[bt.Trade], limit: int = 500) -> dict:
             }
             for idx, row in df.iterrows()
         ]
-        gross_total = float((df["gross_pnl_per_unit"] * bt.LOT_SIZE_NIFTY).sum()) if "gross_pnl_per_unit" in df else 0.0
+        gross_total = float((df["gross_pnl_per_unit"] * lot_size).sum()) if "gross_pnl_per_unit" in df else 0.0
         charges_total = float(df["total_charges"].sum()) if "total_charges" in df else 0.0
         best_trade = float(df["pnl_lot"].max())
         worst_trade = float(df["pnl_lot"].min())
+        required_values = [estimate_trade_capital(row, lot_size) for row in trade_dicts]
+        if required_values:
+            max_required = float(max(required_values))
+            capital_required = {
+                "avg_per_trade": float(sum(required_values) / len(required_values)),
+                "min_per_trade": float(min(required_values)),
+                "max_per_trade": max_required,
+                "recommended_with_buffer": max_required * 1.15,
+                "buffer_pct": 15.0,
+            }
 
     preview = trade_dicts[:limit]
     return {
@@ -136,12 +173,55 @@ def serialize_trades(trades: list[bt.Trade], limit: int = 500) -> dict:
         "charges_total": charges_total,
         "best_trade": best_trade,
         "worst_trade": worst_trade,
+        "capital_required": capital_required,
     }
 
 
 @app.get("/api/health")
 def health():
     return jsonify({"ok": True})
+
+
+@app.get("/api/strategy-settings")
+def list_strategy_settings():
+    STRATEGY_SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+    items = []
+    for path in sorted(STRATEGY_SETTINGS_DIR.glob("*.json")):
+        try:
+            payload = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            continue
+        items.append(
+            {
+                "name": payload.get("name", path.stem),
+                "slug": path.stem,
+                "strategy": payload.get("settings", {}).get("strategy", ""),
+            }
+        )
+    return jsonify({"items": items})
+
+
+@app.get("/api/strategy-settings/<slug>")
+def get_strategy_setting(slug: str):
+    safe_slug = setting_slug(slug)
+    path = STRATEGY_SETTINGS_DIR / f"{safe_slug}.json"
+    if not path.exists():
+        return jsonify({"error": "Strategy setting not found."}), 404
+    return jsonify(json.loads(path.read_text()))
+
+
+@app.post("/api/strategy-settings")
+def save_strategy_setting():
+    payload = request.get_json(force=True, silent=True) or {}
+    name = str(payload.get("name", "")).strip()
+    settings = payload.get("settings")
+    if not name or not isinstance(settings, dict):
+        return jsonify({"error": "Provide both name and settings."}), 400
+    slug = setting_slug(name)
+    STRATEGY_SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+    record = {"name": name, "slug": slug, "settings": settings}
+    (STRATEGY_SETTINGS_DIR / f"{slug}.json").write_text(json.dumps(record, indent=2, sort_keys=True))
+    return jsonify(record)
 
 
 @app.get("/")
@@ -187,9 +267,10 @@ def backtest():
     args.partial_exit_pct = float(payload.get("partial_exit_pct", 25))
     args.full_target_pct = float(payload.get("full_target_pct", 55))
     args.sl_change_pct = float(payload.get("sl_change_pct", 27))
+    args.adverse_exit_minutes = int(payload.get("adverse_exit_minutes", 150))
     trades = run_backtest(args)
     summary = bt.summarize(trades)
-    details = serialize_trades(trades, limit=int(payload.get("preview_limit", 300)))
+    details = serialize_trades(trades, lot_size=int(args.lot_size), limit=int(payload.get("preview_limit", 300)))
     return jsonify(
         {
             "params": vars(args),

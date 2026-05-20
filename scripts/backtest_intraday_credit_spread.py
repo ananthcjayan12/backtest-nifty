@@ -75,6 +75,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-rolls", type=int, default=1)
     p.add_argument("--roll-trigger-pct-credit", type=float, default=0.75)
     p.add_argument("--roll-distance-strikes", type=int, default=1)
+    p.add_argument("--num-lots", type=int, default=1)
+    p.add_argument("--lot-size", type=int, default=None)
     p.add_argument(
         "--spot-file",
         default="data/processed/nifty_spot_1min.parquet",
@@ -96,6 +98,12 @@ def parse_args() -> argparse.Namespace:
         default="all-expiries",
         help="Use real spot/futures signal, original all-expiry synthetic signal, or nearest-expiry synthetic signal.",
     )
+    p.add_argument(
+        "--expiry-day-mode",
+        choices=["all", "exclude", "only"],
+        default="all",
+        help="Trade all days, exclude expiry days, or trade only expiry days.",
+    )
     p.add_argument("--out-trades", default="data/sample/backtest_trades.csv")
     p.add_argument("--out-summary", default="data/sample/backtest_summary.json")
     return p.parse_args()
@@ -115,7 +123,7 @@ def ensure_date_cache(source_data_dir: Path, cache_dir: Path, rebuild: bool = Fa
 
     source = ds.dataset(str(source_data_dir), format="parquet", partitioning="hive")
     scanner = source.scanner(
-        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "close"],
+        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "open", "high", "low", "close"],
         batch_size=250_000,
     )
     rows = 0
@@ -136,9 +144,12 @@ def ensure_date_cache(source_data_dir: Path, cache_dir: Path, rebuild: bool = Fa
 
 
 def load_cached_day_frame(dataset: ds.Dataset, day: dt.date) -> pd.DataFrame:
+    columns = ["timestamp_ist", "expiry_date", "option_type", "strike", "close"]
+    available = set(dataset.schema.names)
+    columns.extend([col for col in ["open", "high", "low"] if col in available])
     table = dataset.to_table(
         filter=(ds.field("trade_date") == day.isoformat()),
-        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "close"],
+        columns=columns,
     )
     df = table.to_pandas()
     if df.empty:
@@ -147,6 +158,8 @@ def load_cached_day_frame(dataset: ds.Dataset, day: dt.date) -> pd.DataFrame:
     df["trade_date"] = df["timestamp_ist"].dt.date
     df["expiry_date"] = pd.to_datetime(df["expiry_date"]).dt.date
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    for col in ["open", "high", "low"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce") if col in df.columns else df["close"]
     return df.dropna(subset=["close"])
 
 
@@ -177,6 +190,16 @@ def expiry_segments(expiries: list[dt.date], start: dt.date, end: dt.date) -> li
     return segments
 
 
+def should_trade_for_expiry_mode(day: dt.date, expiry: dt.date, args: argparse.Namespace) -> bool:
+    mode = getattr(args, "expiry_day_mode", "all")
+    is_expiry_day = day == expiry
+    if mode == "exclude":
+        return not is_expiry_day
+    if mode == "only":
+        return is_expiry_day
+    return True
+
+
 def load_expiry_segment_frame(dataset: ds.Dataset, expiry: dt.date, start: dt.date, end: dt.date) -> pd.DataFrame:
     start_ts = pd.Timestamp(start, tz="Asia/Kolkata")
     end_ts = pd.Timestamp(end + dt.timedelta(days=1), tz="Asia/Kolkata")
@@ -186,7 +209,7 @@ def load_expiry_segment_frame(dataset: ds.Dataset, expiry: dt.date, start: dt.da
             & (ds.field("timestamp_ist") >= start_ts)
             & (ds.field("timestamp_ist") < end_ts)
         ),
-        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "close"],
+        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "open", "high", "low", "close"],
     )
     df = table.to_pandas()
     if df.empty:
@@ -195,6 +218,9 @@ def load_expiry_segment_frame(dataset: ds.Dataset, expiry: dt.date, start: dt.da
     df["trade_date"] = df["timestamp_ist"].dt.date
     df["expiry_date"] = pd.to_datetime(df["expiry_date"]).dt.date
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df["open"] = pd.to_numeric(df["open"], errors="coerce")
+    df["high"] = pd.to_numeric(df["high"], errors="coerce")
+    df["low"] = pd.to_numeric(df["low"], errors="coerce")
     df = df.dropna(subset=["close"])
     return df
 
@@ -385,6 +411,9 @@ def get_next_leg_credit(
 
 def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Namespace) -> list[Trade]:
     trades: list[Trade] = []
+    num_lots = max(1, int(getattr(args, "num_lots", 1)))
+    explicit_lot_size = getattr(args, "lot_size", None)
+    lot_size = int(explicit_lot_size) if explicit_lot_size else num_lots * LOT_SIZE_NIFTY
     entry_start = pd.to_datetime(args.entry_start).time()
     entry_end = pd.to_datetime(args.entry_end).time()
     exit_time = pd.to_datetime(args.exit_time).time()
@@ -436,8 +465,8 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
         return trades
 
     executions = [
-        {"ts": actual_entry_ts, "action": "sell", "price": short_entry, "qty": LOT_SIZE_NIFTY, "leg": "short"},
-        {"ts": actual_entry_ts, "action": "buy", "price": long_entry, "qty": LOT_SIZE_NIFTY, "leg": "long"},
+        {"ts": actual_entry_ts, "action": "sell", "price": short_entry, "qty": lot_size, "leg": "short"},
+        {"ts": actual_entry_ts, "action": "buy", "price": long_entry, "qty": lot_size, "leg": "long"},
     ]
 
     spread = chain[
@@ -507,14 +536,14 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
                             "ts": row["timestamp_ist"],
                             "action": "buy",
                             "price": close_short,
-                            "qty": LOT_SIZE_NIFTY,
+                            "qty": lot_size,
                             "leg": "short_close_roll",
                         },
                         {
                             "ts": row["timestamp_ist"],
                             "action": "sell",
                             "price": close_long,
-                            "qty": LOT_SIZE_NIFTY,
+                            "qty": lot_size,
                             "leg": "long_close_roll",
                         },
                     ]
@@ -550,14 +579,14 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
                             "ts": next_ts,
                             "action": "sell",
                             "price": next_short_entry,
-                            "qty": LOT_SIZE_NIFTY,
+                            "qty": lot_size,
                             "leg": "short_open_roll",
                         },
                         {
                             "ts": next_ts,
                             "action": "buy",
                             "price": next_long_entry,
-                            "qty": LOT_SIZE_NIFTY,
+                            "qty": lot_size,
                             "leg": "long_open_roll",
                         },
                     ]
@@ -597,17 +626,17 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
     long_exit = apply_slippage(float(exit_row["long_px"]), "sell", args.slippage_per_unit)
     executions.extend(
         [
-            {"ts": exit_row["timestamp_ist"], "action": "buy", "price": short_exit, "qty": LOT_SIZE_NIFTY, "leg": "short"},
-            {"ts": exit_row["timestamp_ist"], "action": "sell", "price": long_exit, "qty": LOT_SIZE_NIFTY, "leg": "long"},
+            {"ts": exit_row["timestamp_ist"], "action": "buy", "price": short_exit, "qty": lot_size, "leg": "short"},
+            {"ts": exit_row["timestamp_ist"], "action": "sell", "price": long_exit, "qty": lot_size, "leg": "long"},
         ]
     )
 
     gross_pnl_per_unit = realized_gross_per_unit + (current_credit - (short_exit - long_exit))
     charges = charge_breakdown(executions, args)
     total_charges = charges["total_charges"]
-    charges_per_unit = total_charges / LOT_SIZE_NIFTY
+    charges_per_unit = total_charges / lot_size
     pnl_per_unit = gross_pnl_per_unit - charges_per_unit
-    pnl_lot = pnl_per_unit * LOT_SIZE_NIFTY
+    pnl_lot = pnl_per_unit * lot_size
 
     trades.append(
         Trade(
@@ -652,11 +681,17 @@ def backtest_all_expiries_signal(args: argparse.Namespace) -> list[Trade]:
     dataset = ds.dataset(str(cache_dir), format="parquet", partitioning="hive")
     start = dt.date.fromisoformat(args.start_date)
     end = dt.date.fromisoformat(args.end_date)
+    expiry_set = set(parse_expiry_dirs(data_dir))
     day = start
     prev_day_df = pd.DataFrame()
     trades: list[Trade] = []
 
     while day <= end:
+        is_expiry_day = day in expiry_set
+        mode = getattr(args, "expiry_day_mode", "all")
+        if (mode == "exclude" and is_expiry_day) or (mode == "only" and not is_expiry_day):
+            day += dt.timedelta(days=1)
+            continue
         day_df = load_cached_day_frame(dataset, day)
         if not day_df.empty and not prev_day_df.empty:
             combo = pd.concat([prev_day_df, day_df], ignore_index=True)
@@ -688,6 +723,8 @@ def backtest_nearest_expiry_signal(args: argparse.Namespace) -> list[Trade]:
         spot = estimate_spot_series(segment_df)
         sig = build_5m_signals(spot)
         for day, day_df in segment_df.groupby("trade_date"):
+            if not should_trade_for_expiry_mode(day, expiry, args):
+                continue
             day_sig = sig[sig["trade_date"] == day]
             if not day_sig.empty:
                 trades.extend(backtest_day(day_df, day_sig, args))
@@ -713,6 +750,8 @@ def backtest_spot_signal(args: argparse.Namespace) -> list[Trade]:
         if segment_df.empty:
             continue
         for day, day_df in segment_df.groupby("trade_date"):
+            if not should_trade_for_expiry_mode(day, expiry, args):
+                continue
             day_sig = signals[signals["trade_date"] == day]
             if not day_sig.empty:
                 trades.extend(backtest_day(day_df, day_sig, args))
