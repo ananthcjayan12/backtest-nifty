@@ -1,3 +1,40 @@
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Raw and generated market data
 data/*
 !data/sample/
-!data/sample/**
+data/sample/*
+!data/sample/nifty_options_sample.parquet
+
+# Local analysis outputs are reproducible and can get large/noisy
+data/analysis/
+data/cache/
+data/processed/
+data/nifty/
+
+# App/runtime logs
+*.log
+.env
+.env.*

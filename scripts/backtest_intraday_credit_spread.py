@@ -1,0 +1,770 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pandas as pd
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+
+
+LOT_SIZE_NIFTY = 65
+STRIKE_STEP = 50
+
+
+@dataclass
+class Trade:
+    trade_date: str
+    side: str
+    entry_time: str
+    exit_time: str
+    expiry: str
+    spot_entry: float
+    short_strike: int
+    long_strike: int
+    short_entry: float
+    long_entry: float
+    short_exit: float
+    long_exit: float
+    credit: float
+    gross_pnl_per_unit: float
+    charges_per_unit: float
+    brokerage_total: float
+    stt_total: float
+    exchange_txn_total: float
+    sebi_total: float
+    stamp_total: float
+    gst_total: float
+    total_charges: float
+    pnl_per_unit: float
+    pnl_lot: float
+    exit_reason: str
+    rolled: bool
+    roll_count: int
+    breakeven_armed: bool
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Backtest intraday NIFTY credit spread strategy.")
+    p.add_argument("--data-dir", default="data/processed/nifty_options_parquet")
+    p.add_argument("--start-date", default="2024-10-01")
+    p.add_argument("--end-date", default="2026-03-24")
+    p.add_argument("--entry-start", default="09:45")
+    p.add_argument("--entry-end", default="10:30")
+    p.add_argument("--exit-time", default="15:15")
+    p.add_argument("--short-otm", type=int, default=4)
+    p.add_argument("--long-otm", type=int, default=8)
+    p.add_argument("--profit-target-pct-credit", type=float, default=0.5)
+    p.add_argument("--stop-loss-pct-credit", type=float, default=0.5)
+    p.add_argument("--brokerage-per-order", type=float, default=20.0)
+    p.add_argument("--exchange-txn-rate", type=float, default=0.0003553)
+    p.add_argument("--sebi-rate", type=float, default=0.000001)
+    p.add_argument("--stamp-duty-rate", type=float, default=0.00003)
+    p.add_argument("--gst-rate", type=float, default=0.18)
+    p.add_argument("--slippage-per-unit", type=float, default=0.0)
+    p.add_argument("--breakeven-trigger-pct-credit", type=float, default=0.0)
+    p.add_argument("--enable-roll", action="store_true")
+    p.add_argument("--max-rolls", type=int, default=1)
+    p.add_argument("--roll-trigger-pct-credit", type=float, default=0.75)
+    p.add_argument("--roll-distance-strikes", type=int, default=1)
+    p.add_argument(
+        "--spot-file",
+        default="data/processed/nifty_spot_1min.parquet",
+        help="Optional 1-minute NIFTY spot/futures CSV or parquet for entry signals.",
+    )
+    p.add_argument(
+        "--date-cache-dir",
+        default="data/cache/nifty_options_by_trade_date",
+        help="Date-partitioned cache used for fast day-level backtests.",
+    )
+    p.add_argument(
+        "--rebuild-date-cache",
+        action="store_true",
+        help="Rebuild the date-partitioned cache before running.",
+    )
+    p.add_argument(
+        "--signal-scope",
+        choices=["spot", "all-expiries", "nearest-expiry"],
+        default="all-expiries",
+        help="Use real spot/futures signal, original all-expiry synthetic signal, or nearest-expiry synthetic signal.",
+    )
+    p.add_argument("--out-trades", default="data/sample/backtest_trades.csv")
+    p.add_argument("--out-summary", default="data/sample/backtest_summary.json")
+    return p.parse_args()
+
+
+def ensure_date_cache(source_data_dir: Path, cache_dir: Path, rebuild: bool = False) -> None:
+    ready_file = cache_dir / "_READY.json"
+    if rebuild and cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    if ready_file.exists():
+        return
+
+    tmp_dir = cache_dir.with_name(f"{cache_dir.name}.tmp")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    source = ds.dataset(str(source_data_dir), format="parquet", partitioning="hive")
+    scanner = source.scanner(
+        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "close"],
+        batch_size=250_000,
+    )
+    rows = 0
+    batches = 0
+    for batch in scanner.to_batches():
+        table = pa.Table.from_batches([batch])
+        trade_date = pc.strftime(table["timestamp_ist"], format="%Y-%m-%d")
+        table = table.append_column("trade_date", trade_date)
+        pq.write_to_dataset(table, root_path=str(tmp_dir), partition_cols=["trade_date"])
+        rows += table.num_rows
+        batches += 1
+
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    tmp_dir.rename(cache_dir)
+    ready_file.write_text(json.dumps({"rows": rows, "batches": batches}, indent=2))
+
+
+def load_cached_day_frame(dataset: ds.Dataset, day: dt.date) -> pd.DataFrame:
+    table = dataset.to_table(
+        filter=(ds.field("trade_date") == day.isoformat()),
+        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "close"],
+    )
+    df = table.to_pandas()
+    if df.empty:
+        return df
+    df["timestamp_ist"] = pd.to_datetime(df["timestamp_ist"])
+    df["trade_date"] = df["timestamp_ist"].dt.date
+    df["expiry_date"] = pd.to_datetime(df["expiry_date"]).dt.date
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    return df.dropna(subset=["close"])
+
+
+def parse_expiry_dirs(data_dir: Path) -> list[dt.date]:
+    expiries = []
+    for path in data_dir.glob("expiry_date=*"):
+        try:
+            expiries.append(dt.date.fromisoformat(path.name.split("=", 1)[1]))
+        except ValueError:
+            continue
+    return sorted(expiries)
+
+
+def expiry_segments(expiries: list[dt.date], start: dt.date, end: dt.date) -> list[tuple[dt.date, dt.date, dt.date]]:
+    segments = []
+    prev_expiry = None
+    for expiry in expiries:
+        if expiry < start:
+            prev_expiry = expiry
+            continue
+        segment_start = start if prev_expiry is None else max(start, prev_expiry + dt.timedelta(days=1))
+        segment_end = min(end, expiry)
+        if segment_start <= segment_end:
+            segments.append((expiry, segment_start, segment_end))
+        prev_expiry = expiry
+        if expiry >= end:
+            break
+    return segments
+
+
+def load_expiry_segment_frame(dataset: ds.Dataset, expiry: dt.date, start: dt.date, end: dt.date) -> pd.DataFrame:
+    start_ts = pd.Timestamp(start, tz="Asia/Kolkata")
+    end_ts = pd.Timestamp(end + dt.timedelta(days=1), tz="Asia/Kolkata")
+    table = dataset.to_table(
+        filter=(
+            (ds.field("expiry_date") == expiry.isoformat())
+            & (ds.field("timestamp_ist") >= start_ts)
+            & (ds.field("timestamp_ist") < end_ts)
+        ),
+        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "close"],
+    )
+    df = table.to_pandas()
+    if df.empty:
+        return df
+    df["timestamp_ist"] = pd.to_datetime(df["timestamp_ist"])
+    df["trade_date"] = df["timestamp_ist"].dt.date
+    df["expiry_date"] = pd.to_datetime(df["expiry_date"]).dt.date
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.dropna(subset=["close"])
+    return df
+
+
+def estimate_spot_series(df: pd.DataFrame) -> pd.DataFrame:
+    c = df[df["option_type"] == "CE"][["timestamp_ist", "strike", "close"]].rename(columns={"close": "ce"})
+    p = df[df["option_type"] == "PE"][["timestamp_ist", "strike", "close"]].rename(columns={"close": "pe"})
+    m = c.merge(p, on=["timestamp_ist", "strike"], how="inner")
+    m["spot_est"] = m["strike"] + (m["ce"] - m["pe"])
+    s = m.groupby("timestamp_ist", as_index=False)["spot_est"].median()
+    s = s.sort_values("timestamp_ist")
+    s["trade_date"] = s["timestamp_ist"].dt.date
+    return s
+
+
+def add_signal_indicators(ohlc: pd.DataFrame) -> pd.DataFrame:
+    ohlc = ohlc.copy()
+    ohlc["trade_date"] = ohlc.index.date
+    ohlc["ema20"] = ohlc.groupby("trade_date")["close"].transform(lambda x: x.ewm(span=20, adjust=False).mean())
+
+    typical = (ohlc["high"] + ohlc["low"] + ohlc["close"]) / 3.0
+    if "volume" in ohlc.columns and ohlc["volume"].fillna(0).gt(0).any():
+        volume = ohlc["volume"].fillna(0)
+        cum_pv = (typical * volume).groupby(ohlc["trade_date"]).cumsum()
+        cum_v = volume.groupby(ohlc["trade_date"]).cumsum()
+        ohlc["vwap"] = cum_pv / cum_v.replace(0, pd.NA)
+        ohlc["vwap"] = ohlc["vwap"].ffill()
+    else:
+        ohlc["cum_pv"] = typical.groupby(ohlc["trade_date"]).cumsum()
+        ohlc["cum_v"] = ohlc.groupby("trade_date").cumcount() + 1
+        ohlc["vwap"] = ohlc["cum_pv"] / ohlc["cum_v"]
+
+    day_ohlc = ohlc.groupby("trade_date").agg({"high": "max", "low": "min", "close": "last"})
+    pivots = ((day_ohlc["high"] + day_ohlc["low"] + day_ohlc["close"]) / 3.0).shift(1)
+    ohlc["pivot"] = ohlc["trade_date"].map(pivots)
+    return ohlc.dropna(subset=["pivot"])
+
+
+def build_5m_signals(spot: pd.DataFrame) -> pd.DataFrame:
+    tmp = spot.set_index("timestamp_ist")[["spot_est"]].sort_index()
+    ohlc = tmp["spot_est"].resample("5min").ohlc().dropna()
+    return add_signal_indicators(ohlc)
+
+
+def load_spot_signals(spot_file: Path, start: dt.date, end: dt.date) -> pd.DataFrame:
+    if spot_file.suffix.lower() in {".parquet", ".pq"}:
+        spot = pd.read_parquet(spot_file)
+    else:
+        spot = pd.read_csv(spot_file)
+
+    lower_cols = {c.lower().strip(): c for c in spot.columns}
+    if "timestamp_ist" in lower_cols:
+        ts = pd.to_datetime(spot[lower_cols["timestamp_ist"]])
+    elif "timestamp" in lower_cols:
+        ts = pd.to_datetime(spot[lower_cols["timestamp"]])
+    elif "datetime" in lower_cols:
+        ts = pd.to_datetime(spot[lower_cols["datetime"]])
+    elif "date" in lower_cols and "time" in lower_cols:
+        ts = pd.to_datetime(spot[lower_cols["date"]].astype(str) + " " + spot[lower_cols["time"]].astype(str))
+    elif "date" in lower_cols:
+        ts = pd.to_datetime(spot[lower_cols["date"]])
+    else:
+        raise SystemExit("Spot file needs timestamp_ist, timestamp, datetime, date, or date+time columns.")
+
+    if ts.dt.tz is None:
+        ts = ts.dt.tz_localize("Asia/Kolkata")
+    else:
+        ts = ts.dt.tz_convert("Asia/Kolkata")
+
+    required = ["open", "high", "low", "close"]
+    missing = [c for c in required if c not in lower_cols]
+    if missing:
+        raise SystemExit(f"Spot file missing columns: {', '.join(missing)}")
+
+    out = pd.DataFrame(
+        {
+            "timestamp_ist": ts,
+            "open": pd.to_numeric(spot[lower_cols["open"]], errors="coerce"),
+            "high": pd.to_numeric(spot[lower_cols["high"]], errors="coerce"),
+            "low": pd.to_numeric(spot[lower_cols["low"]], errors="coerce"),
+            "close": pd.to_numeric(spot[lower_cols["close"]], errors="coerce"),
+        }
+    )
+    if "volume" in lower_cols:
+        out["volume"] = pd.to_numeric(spot[lower_cols["volume"]], errors="coerce").fillna(0)
+
+    start_ts = pd.Timestamp(start - dt.timedelta(days=10), tz="Asia/Kolkata")
+    end_ts = pd.Timestamp(end + dt.timedelta(days=1), tz="Asia/Kolkata")
+    out = out[(out["timestamp_ist"] >= start_ts) & (out["timestamp_ist"] < end_ts)]
+    out = out.dropna(subset=["open", "high", "low", "close"]).sort_values("timestamp_ist")
+
+    aggregations = {"open": "first", "high": "max", "low": "min", "close": "last"}
+    if "volume" in out.columns:
+        aggregations["volume"] = "sum"
+    ohlc = out.set_index("timestamp_ist").resample("5min").agg(aggregations).dropna()
+    signals = add_signal_indicators(ohlc)
+    return signals[(signals.index.date >= start) & (signals.index.date <= end)]
+
+
+def get_price(chain: pd.DataFrame, ts: pd.Timestamp, strike: int, opt_type: str) -> float | None:
+    x = chain[(chain["option_type"] == opt_type) & (chain["strike"] == strike) & (chain["timestamp_ist"] >= ts)]
+    if x.empty:
+        return None
+    row = x.iloc[0]
+    if (row["timestamp_ist"] - ts) > pd.Timedelta(minutes=2):
+        return None
+    return float(row["close"])
+
+
+def apply_slippage(price: float, action: str, slippage_per_unit: float) -> float:
+    if action == "buy":
+        return price + slippage_per_unit
+    return max(0.0, price - slippage_per_unit)
+
+
+def stt_sell_rate(trade_ts: pd.Timestamp) -> float:
+    cutoff = pd.Timestamp("2026-04-01", tz="Asia/Kolkata")
+    return 0.0015 if trade_ts >= cutoff else 0.001
+
+
+def round_rupee(value: float) -> float:
+    return float(math.floor(value + 0.5))
+
+
+def charge_breakdown(executions: list[dict], args: argparse.Namespace) -> dict:
+    brokerage = 0.0
+    stt = 0.0
+    exchange_txn = 0.0
+    sebi = 0.0
+    stamp = 0.0
+
+    for ex in executions:
+        turnover = ex["price"] * ex["qty"]
+        brokerage += args.brokerage_per_order
+        exchange_txn += turnover * args.exchange_txn_rate
+        sebi += turnover * args.sebi_rate
+        if ex["action"] == "buy":
+            stamp += turnover * args.stamp_duty_rate
+        else:
+            stt += round_rupee(turnover * stt_sell_rate(ex["ts"]))
+
+    gst = args.gst_rate * (brokerage + exchange_txn + sebi)
+    total = brokerage + stt + exchange_txn + sebi + stamp + gst
+    return {
+        "brokerage_total": brokerage,
+        "stt_total": stt,
+        "exchange_txn_total": exchange_txn,
+        "sebi_total": sebi,
+        "stamp_total": stamp,
+        "gst_total": gst,
+        "total_charges": total,
+    }
+
+
+def build_leg_price_frame(chain: pd.DataFrame, short_strike: int, long_strike: int) -> pd.DataFrame:
+    short_px = chain[chain["strike"] == short_strike][["timestamp_ist", "close"]].rename(columns={"close": "short_px"})
+    long_px = chain[chain["strike"] == long_strike][["timestamp_ist", "close"]].rename(columns={"close": "long_px"})
+    return short_px.merge(long_px, on="timestamp_ist", how="inner").sort_values("timestamp_ist")
+
+
+def get_next_leg_credit(
+    chain: pd.DataFrame,
+    ts: pd.Timestamp,
+    short_strike: int,
+    long_strike: int,
+    opt_type: str,
+    args: argparse.Namespace,
+) -> tuple[float | None, float | None, pd.Timestamp | None]:
+    short_entry_raw = get_price(chain, ts, short_strike, opt_type)
+    long_entry_raw = get_price(chain, ts, long_strike, opt_type)
+    if short_entry_raw is None or long_entry_raw is None:
+        return None, None, None
+
+    short_ts_df = chain[
+        (chain["option_type"] == opt_type) & (chain["strike"] == short_strike) & (chain["timestamp_ist"] >= ts)
+    ]
+    long_ts_df = chain[
+        (chain["option_type"] == opt_type) & (chain["strike"] == long_strike) & (chain["timestamp_ist"] >= ts)
+    ]
+    if short_ts_df.empty or long_ts_df.empty:
+        return None, None, None
+    actual_ts = max(short_ts_df.iloc[0]["timestamp_ist"], long_ts_df.iloc[0]["timestamp_ist"])
+
+    short_entry = apply_slippage(short_entry_raw, "sell", args.slippage_per_unit)
+    long_entry = apply_slippage(long_entry_raw, "buy", args.slippage_per_unit)
+    return short_entry, long_entry, actual_ts
+
+
+def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Namespace) -> list[Trade]:
+    trades: list[Trade] = []
+    entry_start = pd.to_datetime(args.entry_start).time()
+    entry_end = pd.to_datetime(args.entry_end).time()
+    exit_time = pd.to_datetime(args.exit_time).time()
+
+    d = day_df["trade_date"].iloc[0]
+    window = day_sig[(day_sig.index.time >= entry_start) & (day_sig.index.time <= entry_end)]
+    if window.empty:
+        return trades
+
+    signal_row = None
+    side = None
+    for ts, r in window.iterrows():
+        bull = (r["close"] > r["pivot"]) and (r["close"] > r["ema20"]) and (r["close"] > r["vwap"]) and (r["close"] > r["open"])
+        bear = (r["close"] < r["pivot"]) and (r["close"] < r["ema20"]) and (r["close"] < r["vwap"]) and (r["close"] < r["open"])
+        if bull:
+            signal_row, side = r, "bull_put"
+            entry_ts = ts
+            break
+        if bear:
+            signal_row, side = r, "bear_call"
+            entry_ts = ts
+            break
+    if signal_row is None:
+        return trades
+
+    spot_entry = float(signal_row["close"])
+    atm = int(round(spot_entry / STRIKE_STEP) * STRIKE_STEP)
+    if side == "bull_put":
+        short_strike = atm - args.short_otm * STRIKE_STEP
+        long_strike = atm - args.long_otm * STRIKE_STEP
+        short_type = long_type = "PE"
+    else:
+        short_strike = atm + args.short_otm * STRIKE_STEP
+        long_strike = atm + args.long_otm * STRIKE_STEP
+        short_type = long_type = "CE"
+
+    exp = day_df["expiry_date"].iloc[0]
+    if exp < d:
+        return trades
+    chain = day_df.sort_values("timestamp_ist")
+
+    short_entry, long_entry, actual_entry_ts = get_next_leg_credit(
+        chain, entry_ts, short_strike, long_strike, short_type, args
+    )
+    if short_entry is None or long_entry is None or actual_entry_ts is None:
+        return trades
+    credit = short_entry - long_entry
+    if credit <= 0:
+        return trades
+
+    executions = [
+        {"ts": actual_entry_ts, "action": "sell", "price": short_entry, "qty": LOT_SIZE_NIFTY, "leg": "short"},
+        {"ts": actual_entry_ts, "action": "buy", "price": long_entry, "qty": LOT_SIZE_NIFTY, "leg": "long"},
+    ]
+
+    spread = chain[
+        (chain["option_type"].isin([short_type, long_type]))
+        & (chain["timestamp_ist"] >= actual_entry_ts)
+        & (chain["timestamp_ist"].dt.time <= exit_time)
+    ]
+    if spread.empty:
+        return trades
+
+    current_short_strike = short_strike
+    current_long_strike = long_strike
+    current_credit = credit
+    total_credit_collected = credit
+    realized_gross_per_unit = 0.0
+    rolled = False
+    roll_count = 0
+    breakeven_armed = False
+
+    px = build_leg_price_frame(spread, current_short_strike, current_long_strike)
+    if px.empty:
+        return trades
+
+    exit_reason = "time_exit"
+    exit_row = px.iloc[-1]
+    cursor_idx = 0
+    while True:
+        target = args.profit_target_pct_credit * total_credit_collected
+        stop = args.stop_loss_pct_credit * total_credit_collected
+        roll_stop = args.roll_trigger_pct_credit * total_credit_collected
+        rolled_this_cycle = False
+
+        for idx in range(cursor_idx, len(px)):
+            row = px.iloc[idx]
+            spread_now_raw = float(row["short_px"] - row["long_px"])
+            spread_now = max(0.0, spread_now_raw)
+            open_gross_per_unit = realized_gross_per_unit + (current_credit - spread_now)
+
+            if args.breakeven_trigger_pct_credit > 0 and open_gross_per_unit >= (
+                args.breakeven_trigger_pct_credit * total_credit_collected
+            ):
+                breakeven_armed = True
+
+            if open_gross_per_unit >= target:
+                exit_row = row
+                exit_reason = "profit_target"
+                cursor_idx = idx
+                break
+
+            if breakeven_armed and open_gross_per_unit <= 0:
+                exit_row = row
+                exit_reason = "breakeven_stop"
+                cursor_idx = idx
+                break
+
+            if (
+                args.enable_roll
+                and roll_count < args.max_rolls
+                and open_gross_per_unit <= -roll_stop
+            ):
+                close_short = apply_slippage(float(row["short_px"]), "buy", args.slippage_per_unit)
+                close_long = apply_slippage(float(row["long_px"]), "sell", args.slippage_per_unit)
+                realized_gross_per_unit += current_credit - (close_short - close_long)
+                executions.extend(
+                    [
+                        {
+                            "ts": row["timestamp_ist"],
+                            "action": "buy",
+                            "price": close_short,
+                            "qty": LOT_SIZE_NIFTY,
+                            "leg": "short_close_roll",
+                        },
+                        {
+                            "ts": row["timestamp_ist"],
+                            "action": "sell",
+                            "price": close_long,
+                            "qty": LOT_SIZE_NIFTY,
+                            "leg": "long_close_roll",
+                        },
+                    ]
+                )
+
+                shift = args.roll_distance_strikes * STRIKE_STEP
+                if side == "bull_put":
+                    next_short = current_short_strike - shift
+                    next_long = current_long_strike - shift
+                else:
+                    next_short = current_short_strike + shift
+                    next_long = current_long_strike + shift
+
+                next_short_entry, next_long_entry, next_ts = get_next_leg_credit(
+                    chain, row["timestamp_ist"], next_short, next_long, short_type, args
+                )
+                if next_short_entry is None or next_long_entry is None or next_ts is None:
+                    exit_row = row
+                    exit_reason = "roll_unavailable"
+                    cursor_idx = idx
+                    break
+
+                next_credit = next_short_entry - next_long_entry
+                if next_credit <= 0:
+                    exit_row = row
+                    exit_reason = "roll_no_credit"
+                    cursor_idx = idx
+                    break
+
+                executions.extend(
+                    [
+                        {
+                            "ts": next_ts,
+                            "action": "sell",
+                            "price": next_short_entry,
+                            "qty": LOT_SIZE_NIFTY,
+                            "leg": "short_open_roll",
+                        },
+                        {
+                            "ts": next_ts,
+                            "action": "buy",
+                            "price": next_long_entry,
+                            "qty": LOT_SIZE_NIFTY,
+                            "leg": "long_open_roll",
+                        },
+                    ]
+                )
+                current_short_strike = next_short
+                current_long_strike = next_long
+                current_credit = next_credit
+                total_credit_collected += next_credit
+                roll_count += 1
+                rolled = True
+                rolled_this_cycle = True
+                px = build_leg_price_frame(
+                    spread[spread["timestamp_ist"] >= next_ts], current_short_strike, current_long_strike
+                )
+                cursor_idx = 0
+                if px.empty:
+                    exit_row = row
+                    exit_reason = "roll_empty_series"
+                break
+
+            if open_gross_per_unit <= -stop:
+                exit_row = row
+                exit_reason = "stop_loss"
+                cursor_idx = idx
+                break
+        else:
+            cursor_idx = len(px) - 1
+
+        if exit_reason != "time_exit" and not rolled_this_cycle:
+            break
+        if rolled_this_cycle:
+            continue
+        exit_row = px.iloc[-1]
+        break
+
+    short_exit = apply_slippage(float(exit_row["short_px"]), "buy", args.slippage_per_unit)
+    long_exit = apply_slippage(float(exit_row["long_px"]), "sell", args.slippage_per_unit)
+    executions.extend(
+        [
+            {"ts": exit_row["timestamp_ist"], "action": "buy", "price": short_exit, "qty": LOT_SIZE_NIFTY, "leg": "short"},
+            {"ts": exit_row["timestamp_ist"], "action": "sell", "price": long_exit, "qty": LOT_SIZE_NIFTY, "leg": "long"},
+        ]
+    )
+
+    gross_pnl_per_unit = realized_gross_per_unit + (current_credit - (short_exit - long_exit))
+    charges = charge_breakdown(executions, args)
+    total_charges = charges["total_charges"]
+    charges_per_unit = total_charges / LOT_SIZE_NIFTY
+    pnl_per_unit = gross_pnl_per_unit - charges_per_unit
+    pnl_lot = pnl_per_unit * LOT_SIZE_NIFTY
+
+    trades.append(
+        Trade(
+            trade_date=str(d),
+            side=side,
+            entry_time=actual_entry_ts.isoformat(),
+            exit_time=pd.Timestamp(exit_row["timestamp_ist"]).isoformat(),
+            expiry=str(exp),
+            spot_entry=spot_entry,
+            short_strike=short_strike,
+            long_strike=long_strike,
+            short_entry=short_entry,
+            long_entry=long_entry,
+            short_exit=short_exit,
+            long_exit=long_exit,
+            credit=total_credit_collected,
+            gross_pnl_per_unit=gross_pnl_per_unit,
+            charges_per_unit=charges_per_unit,
+            brokerage_total=charges["brokerage_total"],
+            stt_total=charges["stt_total"],
+            exchange_txn_total=charges["exchange_txn_total"],
+            sebi_total=charges["sebi_total"],
+            stamp_total=charges["stamp_total"],
+            gst_total=charges["gst_total"],
+            total_charges=total_charges,
+            pnl_per_unit=pnl_per_unit,
+            pnl_lot=pnl_lot,
+            exit_reason=exit_reason,
+            rolled=rolled,
+            roll_count=roll_count,
+            breakeven_armed=breakeven_armed,
+        )
+    )
+    return trades
+
+
+def backtest_all_expiries_signal(args: argparse.Namespace) -> list[Trade]:
+    data_dir = Path(args.data_dir)
+    cache_dir = Path(args.date_cache_dir)
+    ensure_date_cache(data_dir, cache_dir, rebuild=args.rebuild_date_cache)
+
+    dataset = ds.dataset(str(cache_dir), format="parquet", partitioning="hive")
+    start = dt.date.fromisoformat(args.start_date)
+    end = dt.date.fromisoformat(args.end_date)
+    day = start
+    prev_day_df = pd.DataFrame()
+    trades: list[Trade] = []
+
+    while day <= end:
+        day_df = load_cached_day_frame(dataset, day)
+        if not day_df.empty and not prev_day_df.empty:
+            combo = pd.concat([prev_day_df, day_df], ignore_index=True)
+            spot = estimate_spot_series(combo)
+            sig = build_5m_signals(spot)
+            day_sig = sig[sig["trade_date"] == day]
+            if not day_sig.empty:
+                trades.extend(backtest_day(day_df, day_sig, args))
+        if not day_df.empty:
+            prev_day_df = day_df
+        day += dt.timedelta(days=1)
+
+    return trades
+
+
+def backtest_nearest_expiry_signal(args: argparse.Namespace) -> list[Trade]:
+    data_dir = Path(args.data_dir)
+    dataset = ds.dataset(str(data_dir), format="parquet", partitioning="hive")
+    start = dt.date.fromisoformat(args.start_date)
+    end = dt.date.fromisoformat(args.end_date)
+    trades: list[Trade] = []
+
+    expiries = parse_expiry_dirs(data_dir)
+    segments = expiry_segments(expiries, start, end)
+    for expiry, segment_start, segment_end in segments:
+        segment_df = load_expiry_segment_frame(dataset, expiry, segment_start, segment_end)
+        if segment_df.empty:
+            continue
+        spot = estimate_spot_series(segment_df)
+        sig = build_5m_signals(spot)
+        for day, day_df in segment_df.groupby("trade_date"):
+            day_sig = sig[sig["trade_date"] == day]
+            if not day_sig.empty:
+                trades.extend(backtest_day(day_df, day_sig, args))
+
+    return trades
+
+
+def backtest_spot_signal(args: argparse.Namespace) -> list[Trade]:
+    if not args.spot_file:
+        raise SystemExit("--signal-scope spot requires --spot-file")
+
+    data_dir = Path(args.data_dir)
+    dataset = ds.dataset(str(data_dir), format="parquet", partitioning="hive")
+    start = dt.date.fromisoformat(args.start_date)
+    end = dt.date.fromisoformat(args.end_date)
+    signals = load_spot_signals(Path(args.spot_file), start, end)
+    trades: list[Trade] = []
+
+    expiries = parse_expiry_dirs(data_dir)
+    segments = expiry_segments(expiries, start, end)
+    for expiry, segment_start, segment_end in segments:
+        segment_df = load_expiry_segment_frame(dataset, expiry, segment_start, segment_end)
+        if segment_df.empty:
+            continue
+        for day, day_df in segment_df.groupby("trade_date"):
+            day_sig = signals[signals["trade_date"] == day]
+            if not day_sig.empty:
+                trades.extend(backtest_day(day_df, day_sig, args))
+
+    return trades
+
+
+def summarize(trades: list[Trade]) -> dict:
+    if not trades:
+        return {"trades": 0}
+    df = pd.DataFrame([t.__dict__ for t in trades])
+    wins = (df["pnl_lot"] > 0).sum()
+    monthly = df.copy()
+    monthly["month"] = pd.to_datetime(monthly["trade_date"]).dt.to_period("M")
+    month_pnl = monthly.groupby("month")["pnl_lot"].sum()
+    return {
+        "trades": int(len(df)),
+        "win_rate": float(wins / len(df)),
+        "total_pnl_lot": float(df["pnl_lot"].sum()),
+        "avg_pnl_lot_per_trade": float(df["pnl_lot"].mean()),
+        "best_trade_lot": float(df["pnl_lot"].max()),
+        "worst_trade_lot": float(df["pnl_lot"].min()),
+        "months": int(len(month_pnl)),
+        "avg_monthly_pnl_lot": float(month_pnl.mean()) if len(month_pnl) else 0.0,
+        "profitable_months": int((month_pnl > 0).sum()),
+        "monthly_pnl": {str(k): float(v) for k, v in month_pnl.items()},
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    out_trades = Path(args.out_trades)
+    out_summary = Path(args.out_summary)
+    out_trades.parent.mkdir(parents=True, exist_ok=True)
+    out_summary.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.signal_scope == "spot":
+        trades = backtest_spot_signal(args)
+    elif args.signal_scope == "all-expiries":
+        trades = backtest_all_expiries_signal(args)
+    else:
+        trades = backtest_nearest_expiry_signal(args)
+
+    pd.DataFrame([t.__dict__ for t in trades]).to_csv(out_trades, index=False)
+    summary = summarize(trades)
+    summary["params"] = vars(args)
+    out_summary.write_text(json.dumps(summary, indent=2))
+
+    print(json.dumps(summary, indent=2))
+    print(f"trades_csv={out_trades}")
+    print(f"summary_json={out_summary}")
+
+
+if __name__ == "__main__":
+    main()
