@@ -37,7 +37,8 @@ class Nifty50StrategyConfig:
     rsi_bear_min: float = 26.0
 
     strike_step: int = 50
-    itm_offset: int = 150
+    strike_selection: str = "ITM"
+    strike_offset_points: int = 150
 
     stop_loss_pct: float = 15.0
     partial_exit_pct: float = 25.0
@@ -90,11 +91,15 @@ def atm_strike(nifty_price: float, step: int = 50) -> int:
     return int(round(nifty_price / step) * step)
 
 
-def itm_strike(nifty_price: float, side: OptionSide, cfg: Nifty50StrategyConfig) -> int:
+def resolve_option_strike(nifty_price: float, side: OptionSide, cfg: Nifty50StrategyConfig) -> int:
     atm = atm_strike(nifty_price, cfg.strike_step)
-    if side == "CE":
-        return atm - cfg.itm_offset
-    return atm + cfg.itm_offset
+    mode = str(getattr(cfg, "strike_selection", "ITM")).strip().upper()
+    offset = int(getattr(cfg, "strike_offset_points", 150))
+    if mode == "ATM":
+        return atm
+    if mode == "OTM":
+        return atm + offset if side == "CE" else atm - offset
+    return atm - offset if side == "CE" else atm + offset
 
 
 def option_risk_levels(option_entry_price: float, cfg: Nifty50StrategyConfig) -> dict[str, float]:
@@ -214,7 +219,7 @@ def latest_trade_plan(
         return None
 
     nifty_price = float(row["Close"])
-    strike = itm_strike(nifty_price, side, cfg)
+    strike = resolve_option_strike(nifty_price, side, cfg)
 
     state.trades_today += 1
     state.last_signal_bar = bar_index

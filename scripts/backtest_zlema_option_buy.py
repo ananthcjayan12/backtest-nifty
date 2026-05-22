@@ -15,14 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from new_logic import Nifty50StrategyConfig, prepare_nifty_signals
+from new_logic import Nifty50StrategyConfig, prepare_nifty_signals, resolve_option_strike
 from backtest_intraday_credit_spread import (
     LOT_SIZE_NIFTY,
     apply_slippage,
     charge_breakdown,
-    load_expiry_segment_frame,
     load_spot_signals,
-    parse_expiry_dirs,
     summarize,
 )
 
@@ -85,6 +83,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rsi-bull-max", type=float, default=73)
     parser.add_argument("--rsi-bear-min", type=float, default=26)
     parser.add_argument("--rsi-bear-max", type=float, default=43)
+    parser.add_argument("--strike-selection", default="ITM", choices=["ITM", "ATM", "OTM"])
+    parser.add_argument("--strike-offset-points", type=int, default=150)
     parser.add_argument("--itm-offset", type=int, default=150)
     parser.add_argument("--stop-loss-pct", type=float, default=15)
     parser.add_argument("--partial-exit-pct", type=float, default=25)
@@ -136,7 +136,8 @@ def config_from_args(args: argparse.Namespace) -> Nifty50StrategyConfig:
         rsi_bull_max=args.rsi_bull_max,
         rsi_bear_min=args.rsi_bear_min,
         rsi_bear_max=args.rsi_bear_max,
-        itm_offset=args.itm_offset,
+        strike_selection=str(getattr(args, "strike_selection", "ITM")).upper(),
+        strike_offset_points=int(getattr(args, "strike_offset_points", getattr(args, "itm_offset", 150))),
         stop_loss_pct=args.stop_loss_pct,
         partial_exit_pct=args.partial_exit_pct,
         full_target_pct=args.full_target_pct,
@@ -149,8 +150,7 @@ def atm_strike(nifty_price: float, step: int = 50) -> int:
 
 
 def buy_strike(nifty_price: float, side: str, cfg: Nifty50StrategyConfig) -> int:
-    atm = atm_strike(nifty_price, cfg.strike_step)
-    return atm - cfg.itm_offset if side == "CE" else atm + cfg.itm_offset
+    return resolve_option_strike(nifty_price, side, cfg)
 
 
 def get_option_series(chain: pd.DataFrame, side: str, strike: int, start_ts: pd.Timestamp, end_time: dt.time) -> pd.DataFrame:
@@ -171,6 +171,71 @@ def should_trade_for_expiry_mode(day: dt.date, expiry: dt.date, args: argparse.N
     if mode == "only":
         return is_expiry_day
     return True
+
+
+def parse_expiry_dirs(data_dir: Path) -> list[dt.date]:
+    expiries = []
+    for path in data_dir.glob("expiry_date=*"):
+        try:
+            expiries.append(dt.date.fromisoformat(path.name.split("=", 1)[1]))
+        except ValueError:
+            continue
+    return sorted(expiries)
+
+
+def signal_candidate_contracts(signal_frame: pd.DataFrame, start: dt.date, end: dt.date, cfg: Nifty50StrategyConfig) -> tuple[set[int], set[str]]:
+    strikes: set[int] = set()
+    sides: set[str] = set()
+    segment_signals = signal_frame[(signal_frame.index.date >= start) & (signal_frame.index.date <= end)]
+    for stamp, row in segment_signals.iterrows():
+        current_time = stamp.time()
+        if not (
+            cfg.morning_start <= current_time <= cfg.morning_end
+            or cfg.afternoon_start <= current_time <= cfg.afternoon_end
+        ):
+            continue
+        if cfg.squareoff_start <= current_time <= cfg.squareoff_end:
+            continue
+        if bool(row["CE_Signal"]) and cfg.trade_side in {"Both", "CE only"}:
+            sides.add("CE")
+            strikes.add(buy_strike(float(row["Close"]), "CE", cfg))
+        if bool(row["PE_Signal"]) and cfg.trade_side in {"Both", "PE only"}:
+            sides.add("PE")
+            strikes.add(buy_strike(float(row["Close"]), "PE", cfg))
+    return strikes, sides
+
+
+def load_buy_segment_frame(
+    dataset: ds.Dataset,
+    expiry: dt.date,
+    start: dt.date,
+    end: dt.date,
+    strikes: set[int],
+    sides: set[str],
+) -> pd.DataFrame:
+    if not strikes or not sides:
+        return pd.DataFrame()
+    start_ts = pd.Timestamp(start, tz="Asia/Kolkata")
+    end_ts = pd.Timestamp(end + dt.timedelta(days=1), tz="Asia/Kolkata")
+    table = dataset.to_table(
+        filter=(
+            (ds.field("expiry_date") == expiry.isoformat())
+            & (ds.field("timestamp_ist") >= start_ts)
+            & (ds.field("timestamp_ist") < end_ts)
+            & ds.field("strike").isin(sorted(strikes))
+            & ds.field("option_type").isin(sorted(sides))
+        ),
+        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "open", "high", "low", "close"],
+    )
+    df = table.to_pandas()
+    if df.empty:
+        return df
+    df["timestamp_ist"] = pd.to_datetime(df["timestamp_ist"])
+    df["trade_date"] = df["timestamp_ist"].dt.date
+    df["expiry_date"] = pd.to_datetime(df["expiry_date"]).dt.date
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df.dropna(subset=["close"])
 
 
 def backtest(args: argparse.Namespace) -> list[BuyTrade]:
@@ -200,7 +265,8 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
         if segment_start > segment_end:
             continue
 
-        segment_df = load_expiry_segment_frame(dataset, expiry, segment_start, segment_end)
+        candidate_strikes, candidate_sides = signal_candidate_contracts(signal_frame, segment_start, segment_end, cfg)
+        segment_df = load_buy_segment_frame(dataset, expiry, segment_start, segment_end, candidate_strikes, candidate_sides)
         if segment_df.empty:
             continue
 

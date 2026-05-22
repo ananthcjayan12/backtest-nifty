@@ -1,0 +1,66 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      BOT_MODE: ${BOT_MODE:-paper}
+      TRADING_MODE: ${TRADING_MODE:-paper}
+      LIVE_TRADING_ENABLED: ${LIVE_TRADING_ENABLED:-false}
+      PORT: ${PORT:-5000}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-trading_bot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-trading}}
+      MARKET_CACHE_DIR: ${MARKET_CACHE_DIR:-/app/data/market_cache}
+      BACKTEST_DATA_SOURCE: ${BACKTEST_DATA_SOURCE:-duckdb}
+      BACKTEST_USE_DIRECT_LOADER: ${BACKTEST_USE_DIRECT_LOADER:-true}
+      DUCKDB_DATABASE: ${DUCKDB_DATABASE:-/app/data/market_cache/catalog/market_data.duckdb}
+      DUCKDB_SPOT_FILE: ${DUCKDB_SPOT_FILE:-/app/data/market_cache/spot/nifty_spot_1min.parquet}
+      DUCKDB_OPTIONS_DIR: ${DUCKDB_OPTIONS_DIR:-/app/data/market_cache/options_full}
+      DUCKDB_IMPORT_MODE: ${DUCKDB_IMPORT_MODE:-views}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_PREFIX: ${R2_PREFIX:-nifty-market-data}
+      FYERS_CLIENT_ID: ${FYERS_CLIENT_ID:-}
+      FYERS_REDIRECT_URI: ${FYERS_REDIRECT_URI:-}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-}
+      MAX_ORDERS_PER_SECOND: ${MAX_ORDERS_PER_SECOND:-8}
+      MAX_ORDERS_PER_DAY: ${MAX_ORDERS_PER_DAY:-9500}
+    expose:
+      - "5000"
+    ports:
+      - "${APP_PORT:-5000}:5000"
+    volumes:
+      - app_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import json, urllib.request; data=json.loads(urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=3).read().decode()); raise SystemExit(0 if data.get('ok') else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-trading}
+      POSTGRES_USER: ${POSTGRES_USER:-trading_bot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Coolify environment variables}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-trading_bot} -d ${POSTGRES_DB:-trading}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  app_data:
+  pg_data:

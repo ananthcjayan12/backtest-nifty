@@ -38,3 +38,5 @@ data/nifty/
 *.log
 .env
 .env.*
+
+!.env.example

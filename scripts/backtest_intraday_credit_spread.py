@@ -5,15 +5,14 @@ import argparse
 import datetime as dt
 import json
 import math
-import shutil
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.compute as pc
 import pandas as pd
 import pyarrow.dataset as ds
-import pyarrow.parquet as pq
+
+from backtest_data_loader import BacktestDataLoader, LoaderConfig
 
 
 LOT_SIZE_NIFTY = 65
@@ -109,85 +108,13 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def ensure_date_cache(source_data_dir: Path, cache_dir: Path, rebuild: bool = False) -> None:
-    ready_file = cache_dir / "_READY.json"
-    if rebuild and cache_dir.exists():
-        shutil.rmtree(cache_dir)
-    if ready_file.exists():
-        return
-
-    tmp_dir = cache_dir.with_name(f"{cache_dir.name}.tmp")
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    source = ds.dataset(str(source_data_dir), format="parquet", partitioning="hive")
-    scanner = source.scanner(
-        columns=["timestamp_ist", "expiry_date", "option_type", "strike", "open", "high", "low", "close"],
-        batch_size=250_000,
+def build_loader(args: argparse.Namespace) -> BacktestDataLoader:
+    return BacktestDataLoader(
+        LoaderConfig(
+            start_date=args.start_date,
+            end_date=args.end_date,
+        )
     )
-    rows = 0
-    batches = 0
-    for batch in scanner.to_batches():
-        table = pa.Table.from_batches([batch])
-        trade_date = pc.strftime(table["timestamp_ist"], format="%Y-%m-%d")
-        table = table.append_column("trade_date", trade_date)
-        pq.write_to_dataset(table, root_path=str(tmp_dir), partition_cols=["trade_date"])
-        rows += table.num_rows
-        batches += 1
-
-    cache_dir.parent.mkdir(parents=True, exist_ok=True)
-    if cache_dir.exists():
-        shutil.rmtree(cache_dir)
-    tmp_dir.rename(cache_dir)
-    ready_file.write_text(json.dumps({"rows": rows, "batches": batches}, indent=2))
-
-
-def load_cached_day_frame(dataset: ds.Dataset, day: dt.date) -> pd.DataFrame:
-    columns = ["timestamp_ist", "expiry_date", "option_type", "strike", "close"]
-    available = set(dataset.schema.names)
-    columns.extend([col for col in ["open", "high", "low"] if col in available])
-    table = dataset.to_table(
-        filter=(ds.field("trade_date") == day.isoformat()),
-        columns=columns,
-    )
-    df = table.to_pandas()
-    if df.empty:
-        return df
-    df["timestamp_ist"] = pd.to_datetime(df["timestamp_ist"])
-    df["trade_date"] = df["timestamp_ist"].dt.date
-    df["expiry_date"] = pd.to_datetime(df["expiry_date"]).dt.date
-    df["close"] = pd.to_numeric(df["close"], errors="coerce")
-    for col in ["open", "high", "low"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce") if col in df.columns else df["close"]
-    return df.dropna(subset=["close"])
-
-
-def parse_expiry_dirs(data_dir: Path) -> list[dt.date]:
-    expiries = []
-    for path in data_dir.glob("expiry_date=*"):
-        try:
-            expiries.append(dt.date.fromisoformat(path.name.split("=", 1)[1]))
-        except ValueError:
-            continue
-    return sorted(expiries)
-
-
-def expiry_segments(expiries: list[dt.date], start: dt.date, end: dt.date) -> list[tuple[dt.date, dt.date, dt.date]]:
-    segments = []
-    prev_expiry = None
-    for expiry in expiries:
-        if expiry < start:
-            prev_expiry = expiry
-            continue
-        segment_start = start if prev_expiry is None else max(start, prev_expiry + dt.timedelta(days=1))
-        segment_end = min(end, expiry)
-        if segment_start <= segment_end:
-            segments.append((expiry, segment_start, segment_end))
-        prev_expiry = expiry
-        if expiry >= end:
-            break
-    return segments
 
 
 def should_trade_for_expiry_mode(day: dt.date, expiry: dt.date, args: argparse.Namespace) -> bool:
@@ -223,6 +150,237 @@ def load_expiry_segment_frame(dataset: ds.Dataset, expiry: dt.date, start: dt.da
     df["low"] = pd.to_numeric(df["low"], errors="coerce")
     df = df.dropna(subset=["close"])
     return df
+
+
+class FastParquetBacktestDataLoader:
+    """Small direct-Parquet loader used by the API hot path.
+
+    It exposes the same methods as BacktestDataLoader, but avoids creating a
+    DuckDB catalog/export slice for every credit-spread run.
+    """
+
+    def __init__(self, args: argparse.Namespace):
+        self.data_dir = Path(args.data_dir)
+        self.spot_file = Path(args.spot_file)
+        self.dataset = ds.dataset(self.data_dir, format="parquet", partitioning="hive")
+        self._expiries = self._discover_expiries()
+        self._spot_cache: dict[tuple[str, str, int], pd.DataFrame] = {}
+        self._trade_date_cache: dict[str, pd.DataFrame] = {}
+        self._expiry_cache: dict[tuple[str, str, str], pd.DataFrame] = {}
+        self._manifest_cache: dict[tuple[str, str, str, tuple[int, ...], str, str], pd.DataFrame] = {}
+
+    def __enter__(self) -> "FastParquetBacktestDataLoader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def _discover_expiries(self) -> list[dt.date]:
+        expiries = []
+        for path in self.data_dir.glob("expiry_date=*"):
+            value = path.name.split("=", 1)[-1]
+            try:
+                expiries.append(dt.date.fromisoformat(value))
+            except ValueError:
+                continue
+        return sorted(set(expiries))
+
+    @staticmethod
+    def _normalize_options(df: pd.DataFrame) -> pd.DataFrame:
+        if df.empty:
+            return df
+        out = df.copy()
+        out["timestamp_ist"] = pd.to_datetime(out["timestamp_ist"])
+        if out["timestamp_ist"].dt.tz is None:
+            out["timestamp_ist"] = out["timestamp_ist"].dt.tz_localize("Asia/Kolkata")
+        else:
+            out["timestamp_ist"] = out["timestamp_ist"].dt.tz_convert("Asia/Kolkata")
+        if "trade_date" not in out.columns:
+            out["trade_date"] = out["timestamp_ist"].dt.date
+        else:
+            out["trade_date"] = pd.to_datetime(out["trade_date"], errors="coerce").dt.date
+        out["expiry_date"] = pd.to_datetime(out["expiry_date"], errors="coerce").dt.date
+        out["option_type"] = out["option_type"].astype(str).str.upper()
+        out["strike"] = pd.to_numeric(out["strike"], errors="coerce").astype("Int64")
+        for col in ["open", "high", "low", "close", "volume", "oi"]:
+            if col in out.columns:
+                out[col] = pd.to_numeric(out[col], errors="coerce")
+        out = out.dropna(subset=["timestamp_ist", "trade_date", "expiry_date", "option_type", "strike", "close"])
+        out["strike"] = out["strike"].astype(int)
+        return out.sort_values(["timestamp_ist", "expiry_date", "option_type", "strike"]).reset_index(drop=True)
+
+    @staticmethod
+    def _empty_options() -> pd.DataFrame:
+        return pd.DataFrame(
+            columns=[
+                "timestamp_ist",
+                "trade_date",
+                "expiry_date",
+                "option_type",
+                "strike",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "oi",
+                "contract_symbol",
+            ]
+        )
+
+    def load_spot(self, start: dt.date | str, end: dt.date | str, warmup_days: int = 10) -> pd.DataFrame:
+        start_date = dt.date.fromisoformat(str(start)) if not isinstance(start, dt.date) else start
+        end_date = dt.date.fromisoformat(str(end)) if not isinstance(end, dt.date) else end
+        key = (start_date.isoformat(), end_date.isoformat(), int(warmup_days))
+        cached = self._spot_cache.get(key)
+        if cached is not None:
+            return cached.copy()
+        spot = pd.read_parquet(self.spot_file) if self.spot_file.suffix.lower() in {".parquet", ".pq"} else pd.read_csv(self.spot_file)
+        lower_cols = {str(col).lower().strip(): col for col in spot.columns}
+        ts_col = lower_cols.get("timestamp_ist") or lower_cols.get("timestamp") or lower_cols.get("datetime")
+        if ts_col is None:
+            raise SystemExit("Spot file needs timestamp_ist, timestamp, or datetime column.")
+        ts = pd.to_datetime(spot[ts_col], errors="coerce")
+        if ts.dt.tz is None:
+            ts = ts.dt.tz_localize("Asia/Kolkata", nonexistent="shift_forward", ambiguous="NaT")
+        else:
+            ts = ts.dt.tz_convert("Asia/Kolkata")
+        out = pd.DataFrame(
+            {
+                "timestamp_ist": ts,
+                "open": pd.to_numeric(spot[lower_cols["open"]], errors="coerce"),
+                "high": pd.to_numeric(spot[lower_cols["high"]], errors="coerce"),
+                "low": pd.to_numeric(spot[lower_cols["low"]], errors="coerce"),
+                "close": pd.to_numeric(spot[lower_cols["close"]], errors="coerce"),
+            }
+        )
+        if "volume" in lower_cols:
+            out["volume"] = pd.to_numeric(spot[lower_cols["volume"]], errors="coerce").fillna(0)
+        start_ts = pd.Timestamp(start_date - dt.timedelta(days=warmup_days), tz="Asia/Kolkata")
+        end_ts = pd.Timestamp(end_date + dt.timedelta(days=1), tz="Asia/Kolkata")
+        out = out[(out["timestamp_ist"] >= start_ts) & (out["timestamp_ist"] < end_ts)].dropna()
+        out = out.sort_values("timestamp_ist").reset_index(drop=True)
+        self._spot_cache[key] = out
+        return out.copy()
+
+    def get_expiries(self, start: dt.date | str, end: dt.date | str) -> list[dt.date]:
+        start_date = dt.date.fromisoformat(str(start)) if not isinstance(start, dt.date) else start
+        end_date = dt.date.fromisoformat(str(end)) if not isinstance(end, dt.date) else end
+        return [expiry for expiry in self._expiries if start_date <= expiry <= end_date]
+
+    def get_nearest_expiry(self, trade_date: dt.date | str) -> dt.date | None:
+        day = dt.date.fromisoformat(str(trade_date)) if not isinstance(trade_date, dt.date) else trade_date
+        for expiry in self._expiries:
+            if expiry >= day:
+                return expiry
+        return None
+
+    def load_trade_date_options(self, trade_date: dt.date | str) -> pd.DataFrame:
+        day = dt.date.fromisoformat(str(trade_date)) if not isinstance(trade_date, dt.date) else trade_date
+        key = day.isoformat()
+        cached = self._trade_date_cache.get(key)
+        if cached is not None:
+            return cached.copy()
+        start_ts = pd.Timestamp(day, tz="Asia/Kolkata")
+        end_ts = pd.Timestamp(day + dt.timedelta(days=1), tz="Asia/Kolkata")
+        table = self.dataset.to_table(
+            filter=(ds.field("timestamp_ist") >= start_ts) & (ds.field("timestamp_ist") < end_ts),
+            columns=[
+                "timestamp_ist",
+                "expiry_date",
+                "option_type",
+                "strike",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "oi",
+                "contract_symbol",
+            ],
+        )
+        out = self._normalize_options(table.to_pandas())
+        self._trade_date_cache[key] = out
+        return out.copy()
+
+    def load_expiry_range(self, expiry: dt.date | str, start: dt.date | str, end: dt.date | str) -> pd.DataFrame:
+        expiry_date = dt.date.fromisoformat(str(expiry)) if not isinstance(expiry, dt.date) else expiry
+        start_date = dt.date.fromisoformat(str(start)) if not isinstance(start, dt.date) else start
+        end_date = dt.date.fromisoformat(str(end)) if not isinstance(end, dt.date) else end
+        key = (expiry_date.isoformat(), start_date.isoformat(), end_date.isoformat())
+        cached = self._expiry_cache.get(key)
+        if cached is not None:
+            return cached.copy()
+        out = load_expiry_segment_frame(self.dataset, expiry_date, start_date, end_date)
+        out = self._normalize_options(out) if not out.empty else self._empty_options()
+        self._expiry_cache[key] = out
+        return out.copy()
+
+    def query_options_by_manifest(self, manifest_df: pd.DataFrame) -> pd.DataFrame:
+        if manifest_df.empty:
+            return self._empty_options()
+        manifest = manifest_df.copy()
+        manifest["trade_date"] = pd.to_datetime(manifest["trade_date"], errors="coerce").dt.date
+        manifest["expiry_date"] = pd.to_datetime(manifest["expiry_date"], errors="coerce").dt.date
+        manifest["option_type"] = manifest["option_type"].astype(str).str.upper()
+        manifest["strike"] = pd.to_numeric(manifest["strike"], errors="coerce").astype("Int64")
+        manifest["from_ts"] = pd.to_datetime(manifest["from_ts"], errors="coerce")
+        manifest["to_ts"] = pd.to_datetime(manifest["to_ts"], errors="coerce")
+        manifest = manifest.dropna(subset=["trade_date", "expiry_date", "option_type", "strike", "from_ts", "to_ts"])
+        if manifest.empty:
+            return self._empty_options()
+        manifest["strike"] = manifest["strike"].astype(int)
+
+        frames: list[pd.DataFrame] = []
+        group_cols = ["trade_date", "expiry_date", "option_type", "from_ts", "to_ts"]
+        for group_key, group in manifest.groupby(group_cols, sort=False, dropna=False):
+            trade_date, expiry_date, option_type, from_ts, to_ts = group_key
+            strikes = tuple(sorted({int(value) for value in group["strike"].dropna()}))
+            if not strikes:
+                continue
+            if from_ts.tzinfo is None:
+                from_ts = from_ts.tz_localize("Asia/Kolkata")
+            if to_ts.tzinfo is None:
+                to_ts = to_ts.tz_localize("Asia/Kolkata")
+            cache_key = (trade_date.isoformat(), expiry_date.isoformat(), option_type, strikes, from_ts.isoformat(), to_ts.isoformat())
+            cached = self._manifest_cache.get(cache_key)
+            if cached is not None:
+                frames.append(cached.copy())
+                continue
+            table = self.dataset.to_table(
+                filter=(
+                    (ds.field("expiry_date") == expiry_date.isoformat())
+                    & (ds.field("option_type") == option_type)
+                    & (ds.field("strike").isin(list(strikes)))
+                    & (ds.field("timestamp_ist") >= from_ts)
+                    & (ds.field("timestamp_ist") <= to_ts)
+                ),
+                columns=[
+                    "timestamp_ist",
+                    "expiry_date",
+                    "option_type",
+                    "strike",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "oi",
+                    "contract_symbol",
+                ],
+            )
+            out = self._normalize_options(table.to_pandas())
+            self._manifest_cache[cache_key] = out
+            frames.append(out.copy())
+        if not frames:
+            return self._empty_options()
+        return self._normalize_options(pd.concat(frames, ignore_index=True)).drop_duplicates(
+            subset=["timestamp_ist", "trade_date", "expiry_date", "option_type", "strike"],
+            keep="last",
+        )
 
 
 def estimate_spot_series(df: pd.DataFrame) -> pd.DataFrame:
@@ -263,6 +421,22 @@ def build_5m_signals(spot: pd.DataFrame) -> pd.DataFrame:
     tmp = spot.set_index("timestamp_ist")[["spot_est"]].sort_index()
     ohlc = tmp["spot_est"].resample("5min").ohlc().dropna()
     return add_signal_indicators(ohlc)
+
+
+def build_spot_signals_from_frame(spot: pd.DataFrame, start: dt.date, end: dt.date) -> pd.DataFrame:
+    out = spot.copy()
+    out["timestamp_ist"] = pd.to_datetime(out["timestamp_ist"])
+    start_ts = pd.Timestamp(start - dt.timedelta(days=10), tz="Asia/Kolkata")
+    end_ts = pd.Timestamp(end + dt.timedelta(days=1), tz="Asia/Kolkata")
+    out = out[(out["timestamp_ist"] >= start_ts) & (out["timestamp_ist"] < end_ts)]
+    out = out.dropna(subset=["open", "high", "low", "close"]).sort_values("timestamp_ist")
+
+    aggregations = {"open": "first", "high": "max", "low": "min", "close": "last"}
+    if "volume" in out.columns:
+        aggregations["volume"] = "sum"
+    ohlc = out.set_index("timestamp_ist").resample("5min").agg(aggregations).dropna()
+    signals = add_signal_indicators(ohlc)
+    return signals[(signals.index.date >= start) & (signals.index.date <= end)]
 
 
 def load_spot_signals(spot_file: Path, start: dt.date, end: dt.date) -> pd.DataFrame:
@@ -306,18 +480,7 @@ def load_spot_signals(spot_file: Path, start: dt.date, end: dt.date) -> pd.DataF
     )
     if "volume" in lower_cols:
         out["volume"] = pd.to_numeric(spot[lower_cols["volume"]], errors="coerce").fillna(0)
-
-    start_ts = pd.Timestamp(start - dt.timedelta(days=10), tz="Asia/Kolkata")
-    end_ts = pd.Timestamp(end + dt.timedelta(days=1), tz="Asia/Kolkata")
-    out = out[(out["timestamp_ist"] >= start_ts) & (out["timestamp_ist"] < end_ts)]
-    out = out.dropna(subset=["open", "high", "low", "close"]).sort_values("timestamp_ist")
-
-    aggregations = {"open": "first", "high": "max", "low": "min", "close": "last"}
-    if "volume" in out.columns:
-        aggregations["volume"] = "sum"
-    ohlc = out.set_index("timestamp_ist").resample("5min").agg(aggregations).dropna()
-    signals = add_signal_indicators(ohlc)
-    return signals[(signals.index.date >= start) & (signals.index.date <= end)]
+    return build_spot_signals_from_frame(out, start, end)
 
 
 def get_price(chain: pd.DataFrame, ts: pd.Timestamp, strike: int, opt_type: str) -> float | None:
@@ -409,19 +572,29 @@ def get_next_leg_credit(
     return short_entry, long_entry, actual_ts
 
 
-def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Namespace) -> list[Trade]:
-    trades: list[Trade] = []
-    num_lots = max(1, int(getattr(args, "num_lots", 1)))
-    explicit_lot_size = getattr(args, "lot_size", None)
-    lot_size = int(explicit_lot_size) if explicit_lot_size else num_lots * LOT_SIZE_NIFTY
+@dataclass
+class CreditSpreadSetup:
+    trade_date: dt.date
+    expiry: dt.date
+    side: str
+    option_type: str
+    entry_ts: pd.Timestamp
+    spot_entry: float
+    short_strike: int
+    long_strike: int
+
+
+def resolve_credit_spread_setup(
+    day_sig: pd.DataFrame,
+    trade_date: dt.date,
+    expiry: dt.date,
+    args: argparse.Namespace,
+) -> CreditSpreadSetup | None:
     entry_start = pd.to_datetime(args.entry_start).time()
     entry_end = pd.to_datetime(args.entry_end).time()
-    exit_time = pd.to_datetime(args.exit_time).time()
-
-    d = day_df["trade_date"].iloc[0]
     window = day_sig[(day_sig.index.time >= entry_start) & (day_sig.index.time <= entry_end)]
     if window.empty:
-        return trades
+        return None
 
     signal_row = None
     side = None
@@ -437,26 +610,70 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
             entry_ts = ts
             break
     if signal_row is None:
-        return trades
+        return None
 
     spot_entry = float(signal_row["close"])
     atm = int(round(spot_entry / STRIKE_STEP) * STRIKE_STEP)
     if side == "bull_put":
         short_strike = atm - args.short_otm * STRIKE_STEP
         long_strike = atm - args.long_otm * STRIKE_STEP
-        short_type = long_type = "PE"
+        option_type = "PE"
     else:
         short_strike = atm + args.short_otm * STRIKE_STEP
         long_strike = atm + args.long_otm * STRIKE_STEP
-        short_type = long_type = "CE"
+        option_type = "CE"
 
-    exp = day_df["expiry_date"].iloc[0]
-    if exp < d:
+    return CreditSpreadSetup(
+        trade_date=trade_date,
+        expiry=expiry,
+        side=side,
+        option_type=option_type,
+        entry_ts=entry_ts,
+        spot_entry=spot_entry,
+        short_strike=short_strike,
+        long_strike=long_strike,
+    )
+
+
+def build_credit_spread_manifest(setup: CreditSpreadSetup, args: argparse.Namespace) -> pd.DataFrame:
+    exit_time = pd.to_datetime(args.exit_time).time()
+    to_ts = pd.Timestamp.combine(setup.trade_date, exit_time).tz_localize("Asia/Kolkata")
+    rows = []
+    shift = args.roll_distance_strikes * STRIKE_STEP
+    for roll_idx in range(max(0, int(args.max_rolls)) + 1):
+        offset = roll_idx * shift
+        if setup.side == "bull_put":
+            short_strike = setup.short_strike - offset
+            long_strike = setup.long_strike - offset
+        else:
+            short_strike = setup.short_strike + offset
+            long_strike = setup.long_strike + offset
+        for strike in [short_strike, long_strike]:
+            rows.append(
+                {
+                    "trade_date": setup.trade_date,
+                    "expiry_date": setup.expiry,
+                    "option_type": setup.option_type,
+                    "strike": strike,
+                    "from_ts": setup.entry_ts,
+                    "to_ts": to_ts,
+                }
+            )
+    return pd.DataFrame(rows).drop_duplicates()
+
+
+def simulate_credit_spread(chain: pd.DataFrame, setup: CreditSpreadSetup, args: argparse.Namespace) -> list[Trade]:
+    trades: list[Trade] = []
+    num_lots = max(1, int(getattr(args, "num_lots", 1)))
+    explicit_lot_size = getattr(args, "lot_size", None)
+    lot_size = int(explicit_lot_size) if explicit_lot_size else num_lots * LOT_SIZE_NIFTY
+    exit_time = pd.to_datetime(args.exit_time).time()
+    chain = chain.sort_values("timestamp_ist")
+    if chain.empty:
         return trades
-    chain = day_df.sort_values("timestamp_ist")
 
     short_entry, long_entry, actual_entry_ts = get_next_leg_credit(
-        chain, entry_ts, short_strike, long_strike, short_type, args
+        chain, setup.entry_ts, setup.short_strike, setup.long_strike, setup.option_type, args
     )
     if short_entry is None or long_entry is None or actual_entry_ts is None:
         return trades
@@ -470,15 +687,15 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
     ]
 
     spread = chain[
-        (chain["option_type"].isin([short_type, long_type]))
+        (chain["option_type"] == setup.option_type)
         & (chain["timestamp_ist"] >= actual_entry_ts)
         & (chain["timestamp_ist"].dt.time <= exit_time)
     ]
     if spread.empty:
         return trades
 
-    current_short_strike = short_strike
-    current_long_strike = long_strike
+    current_short_strike = setup.short_strike
+    current_long_strike = setup.long_strike
     current_credit = credit
     total_credit_collected = credit
     realized_gross_per_unit = 0.0
@@ -550,7 +767,7 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
                 )
 
                 shift = args.roll_distance_strikes * STRIKE_STEP
-                if side == "bull_put":
+                if setup.side == "bull_put":
                     next_short = current_short_strike - shift
                     next_long = current_long_strike - shift
                 else:
@@ -558,7 +775,7 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
                     next_long = current_long_strike + shift
 
                 next_short_entry, next_long_entry, next_ts = get_next_leg_credit(
-                    chain, row["timestamp_ist"], next_short, next_long, short_type, args
+                    chain, row["timestamp_ist"], next_short, next_long, setup.option_type, args
                 )
                 if next_short_entry is None or next_long_entry is None or next_ts is None:
                     exit_row = row
@@ -640,14 +857,14 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
 
     trades.append(
         Trade(
-            trade_date=str(d),
-            side=side,
+            trade_date=str(setup.trade_date),
+            side=setup.side,
             entry_time=actual_entry_ts.isoformat(),
             exit_time=pd.Timestamp(exit_row["timestamp_ist"]).isoformat(),
-            expiry=str(exp),
-            spot_entry=spot_entry,
-            short_strike=short_strike,
-            long_strike=long_strike,
+            expiry=str(setup.expiry),
+            spot_entry=setup.spot_entry,
+            short_strike=setup.short_strike,
+            long_strike=setup.long_strike,
             short_entry=short_entry,
             long_entry=long_entry,
             short_exit=short_exit,
@@ -673,88 +890,94 @@ def backtest_day(day_df: pd.DataFrame, day_sig: pd.DataFrame, args: argparse.Nam
     return trades
 
 
-def backtest_all_expiries_signal(args: argparse.Namespace) -> list[Trade]:
-    data_dir = Path(args.data_dir)
-    cache_dir = Path(args.date_cache_dir)
-    ensure_date_cache(data_dir, cache_dir, rebuild=args.rebuild_date_cache)
-
-    dataset = ds.dataset(str(cache_dir), format="parquet", partitioning="hive")
+def backtest_all_expiries_signal(args: argparse.Namespace, loader: BacktestDataLoader | None = None) -> list[Trade]:
     start = dt.date.fromisoformat(args.start_date)
     end = dt.date.fromisoformat(args.end_date)
-    expiry_set = set(parse_expiry_dirs(data_dir))
     day = start
     prev_day_df = pd.DataFrame()
     trades: list[Trade] = []
+    loader_ctx = nullcontext(loader) if loader is not None else build_loader(args)
+    with loader_ctx as loader_obj:
+        while day <= end:
+            nearest_expiry = loader_obj.get_nearest_expiry(day)
+            if nearest_expiry is None:
+                day += dt.timedelta(days=1)
+                continue
+            if not should_trade_for_expiry_mode(day, nearest_expiry, args):
+                day += dt.timedelta(days=1)
+                continue
 
-    while day <= end:
-        is_expiry_day = day in expiry_set
-        mode = getattr(args, "expiry_day_mode", "all")
-        if (mode == "exclude" and is_expiry_day) or (mode == "only" and not is_expiry_day):
+            day_df = loader_obj.load_trade_date_options(day)
+            if not day_df.empty and not prev_day_df.empty:
+                combo = pd.concat([prev_day_df, day_df], ignore_index=True)
+                spot = estimate_spot_series(combo)
+                sig = build_5m_signals(spot)
+                day_sig = sig[sig["trade_date"] == day]
+                setup = resolve_credit_spread_setup(day_sig, day, nearest_expiry, args)
+                if setup is not None:
+                    manifest = build_credit_spread_manifest(setup, args)
+                    chain = loader_obj.query_options_by_manifest(manifest)
+                    trades.extend(simulate_credit_spread(chain, setup, args))
+            if not day_df.empty:
+                prev_day_df = day_df
             day += dt.timedelta(days=1)
-            continue
-        day_df = load_cached_day_frame(dataset, day)
-        if not day_df.empty and not prev_day_df.empty:
-            combo = pd.concat([prev_day_df, day_df], ignore_index=True)
-            spot = estimate_spot_series(combo)
-            sig = build_5m_signals(spot)
-            day_sig = sig[sig["trade_date"] == day]
-            if not day_sig.empty:
-                trades.extend(backtest_day(day_df, day_sig, args))
-        if not day_df.empty:
-            prev_day_df = day_df
-        day += dt.timedelta(days=1)
 
     return trades
 
 
-def backtest_nearest_expiry_signal(args: argparse.Namespace) -> list[Trade]:
-    data_dir = Path(args.data_dir)
-    dataset = ds.dataset(str(data_dir), format="parquet", partitioning="hive")
+def backtest_nearest_expiry_signal(args: argparse.Namespace, loader: BacktestDataLoader | None = None) -> list[Trade]:
     start = dt.date.fromisoformat(args.start_date)
     end = dt.date.fromisoformat(args.end_date)
     trades: list[Trade] = []
-
-    expiries = parse_expiry_dirs(data_dir)
-    segments = expiry_segments(expiries, start, end)
-    for expiry, segment_start, segment_end in segments:
-        segment_df = load_expiry_segment_frame(dataset, expiry, segment_start, segment_end)
-        if segment_df.empty:
-            continue
-        spot = estimate_spot_series(segment_df)
-        sig = build_5m_signals(spot)
-        for day, day_df in segment_df.groupby("trade_date"):
-            if not should_trade_for_expiry_mode(day, expiry, args):
+    loader_ctx = nullcontext(loader) if loader is not None else build_loader(args)
+    with loader_ctx as loader_obj:
+        day = start
+        while day <= end:
+            expiry = loader_obj.get_nearest_expiry(day)
+            if expiry is None or not should_trade_for_expiry_mode(day, expiry, args):
+                day += dt.timedelta(days=1)
                 continue
+            signal_chain = loader_obj.load_expiry_range(expiry, day, day)
+            if signal_chain.empty:
+                day += dt.timedelta(days=1)
+                continue
+            spot = estimate_spot_series(signal_chain)
+            sig = build_5m_signals(spot)
             day_sig = sig[sig["trade_date"] == day]
-            if not day_sig.empty:
-                trades.extend(backtest_day(day_df, day_sig, args))
+            setup = resolve_credit_spread_setup(day_sig, day, expiry, args)
+            if setup is not None:
+                manifest = build_credit_spread_manifest(setup, args)
+                chain = loader_obj.query_options_by_manifest(manifest)
+                trades.extend(simulate_credit_spread(chain, setup, args))
+            day += dt.timedelta(days=1)
 
     return trades
 
 
-def backtest_spot_signal(args: argparse.Namespace) -> list[Trade]:
+def backtest_spot_signal(args: argparse.Namespace, loader: BacktestDataLoader | None = None) -> list[Trade]:
     if not args.spot_file:
         raise SystemExit("--signal-scope spot requires --spot-file")
 
-    data_dir = Path(args.data_dir)
-    dataset = ds.dataset(str(data_dir), format="parquet", partitioning="hive")
     start = dt.date.fromisoformat(args.start_date)
     end = dt.date.fromisoformat(args.end_date)
-    signals = load_spot_signals(Path(args.spot_file), start, end)
     trades: list[Trade] = []
-
-    expiries = parse_expiry_dirs(data_dir)
-    segments = expiry_segments(expiries, start, end)
-    for expiry, segment_start, segment_end in segments:
-        segment_df = load_expiry_segment_frame(dataset, expiry, segment_start, segment_end)
-        if segment_df.empty:
-            continue
-        for day, day_df in segment_df.groupby("trade_date"):
-            if not should_trade_for_expiry_mode(day, expiry, args):
+    loader_ctx = nullcontext(loader) if loader is not None else build_loader(args)
+    with loader_ctx as loader_obj:
+        spot = loader_obj.load_spot(start, end)
+        signals = build_spot_signals_from_frame(spot, start, end)
+        day = start
+        while day <= end:
+            expiry = loader_obj.get_nearest_expiry(day)
+            if expiry is None or not should_trade_for_expiry_mode(day, expiry, args):
+                day += dt.timedelta(days=1)
                 continue
             day_sig = signals[signals["trade_date"] == day]
-            if not day_sig.empty:
-                trades.extend(backtest_day(day_df, day_sig, args))
+            setup = resolve_credit_spread_setup(day_sig, day, expiry, args)
+            if setup is not None:
+                manifest = build_credit_spread_manifest(setup, args)
+                chain = loader_obj.query_options_by_manifest(manifest)
+                trades.extend(simulate_credit_spread(chain, setup, args))
+            day += dt.timedelta(days=1)
 
     return trades
 

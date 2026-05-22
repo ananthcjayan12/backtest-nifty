@@ -1,0 +1,27 @@
+services:
+  web:
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      FLASK_ENV: ${FLASK_ENV:-development}
+      MARKET_CACHE_DIR: ${MARKET_CACHE_DIR:-/app/data/market_cache}
+      BACKTEST_DATA_SOURCE: ${BACKTEST_DATA_SOURCE:-duckdb}
+      BACKTEST_USE_DIRECT_LOADER: ${BACKTEST_USE_DIRECT_LOADER:-true}
+      DUCKDB_DATABASE: ${DUCKDB_DATABASE:-/app/data/market_cache/catalog/market_data.duckdb}
+      DUCKDB_SPOT_FILE: ${DUCKDB_SPOT_FILE:-/app/data/market_cache/spot/nifty_spot_1min.parquet}
+      DUCKDB_OPTIONS_DIR: ${DUCKDB_OPTIONS_DIR:-/app/data/market_cache/options_full}
+      DUCKDB_IMPORT_MODE: ${DUCKDB_IMPORT_MODE:-views}
+      R2_PREFIX: ${R2_PREFIX:-nifty-market-data}
+    volumes:
+      - ./backend:/app/backend
+      - ./scripts:/app/scripts
+      - ./docs:/app/docs
+      - ./new_logic.py:/app/new_logic.py
+      - ./frontend/dist:/app/frontend/dist
+      - ./data/market_cache:/app/data/market_cache
+      - ./data/market_landing:/app/data/market_landing
+      - ./data/backtest_results:/app/data/backtest_results
+      - ./data/live_bot:/app/data/live_bot
+      - ./data/strategy_settings:/app/data/strategy_settings
+      - ./data/processed:/app/import_data/processed:ro
+      - app_data:/app/data
+    command: sh -c "gunicorn --reload --bind 0.0.0.0:${PORT:-5000} --workers 1 --threads ${WEB_THREADS:-4} --timeout ${WEB_TIMEOUT:-120} backend.app:app"
