@@ -70,6 +70,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gst-rate", type=float, default=0.18)
     p.add_argument("--slippage-per-unit", type=float, default=0.0)
     p.add_argument("--breakeven-trigger-pct-credit", type=float, default=0.0)
+    p.add_argument("--min-entry-credit", type=float, default=0.0)
+    p.add_argument("--max-entry-credit", type=float, default=0.0)
+    p.add_argument("--min-dte", type=int, default=0)
+    p.add_argument("--max-dte", type=int, default=999)
+    p.add_argument("--credit-side-mode", choices=["both", "bull_put", "bear_call"], default="both")
     p.add_argument("--enable-roll", action="store_true")
     p.add_argument("--max-rolls", type=int, default=1)
     p.add_argument("--roll-trigger-pct-credit", type=float, default=0.75)
@@ -419,7 +424,9 @@ def add_signal_indicators(ohlc: pd.DataFrame) -> pd.DataFrame:
 
 def build_5m_signals(spot: pd.DataFrame) -> pd.DataFrame:
     tmp = spot.set_index("timestamp_ist")[["spot_est"]].sort_index()
-    ohlc = tmp["spot_est"].resample("5min").ohlc().dropna()
+    # Timestamps in FYERS 1-minute history represent candle starts. Label the
+    # 5-minute signal at the first moment after the bar is complete.
+    ohlc = tmp["spot_est"].resample("5min", label="right", closed="left").ohlc().dropna()
     return add_signal_indicators(ohlc)
 
 
@@ -434,7 +441,8 @@ def build_spot_signals_from_frame(spot: pd.DataFrame, start: dt.date, end: dt.da
     aggregations = {"open": "first", "high": "max", "low": "min", "close": "last"}
     if "volume" in out.columns:
         aggregations["volume"] = "sum"
-    ohlc = out.set_index("timestamp_ist").resample("5min").agg(aggregations).dropna()
+    # Avoid lookahead: a signal from 09:15-09:19 can only be traded from 09:20.
+    ohlc = out.set_index("timestamp_ist").resample("5min", label="right", closed="left").agg(aggregations).dropna()
     signals = add_signal_indicators(ohlc)
     return signals[(signals.index.date >= start) & (signals.index.date <= end)]
 
@@ -483,14 +491,14 @@ def load_spot_signals(spot_file: Path, start: dt.date, end: dt.date) -> pd.DataF
     return build_spot_signals_from_frame(out, start, end)
 
 
-def get_price(chain: pd.DataFrame, ts: pd.Timestamp, strike: int, opt_type: str) -> float | None:
+def get_price(chain: pd.DataFrame, ts: pd.Timestamp, strike: int, opt_type: str, price_col: str = "close") -> float | None:
     x = chain[(chain["option_type"] == opt_type) & (chain["strike"] == strike) & (chain["timestamp_ist"] >= ts)]
     if x.empty:
         return None
     row = x.iloc[0]
     if (row["timestamp_ist"] - ts) > pd.Timedelta(minutes=2):
         return None
-    return float(row["close"])
+    return float(row[price_col])
 
 
 def apply_slippage(price: float, action: str, slippage_per_unit: float) -> float:
@@ -539,9 +547,51 @@ def charge_breakdown(executions: list[dict], args: argparse.Namespace) -> dict:
 
 
 def build_leg_price_frame(chain: pd.DataFrame, short_strike: int, long_strike: int) -> pd.DataFrame:
-    short_px = chain[chain["strike"] == short_strike][["timestamp_ist", "close"]].rename(columns={"close": "short_px"})
-    long_px = chain[chain["strike"] == long_strike][["timestamp_ist", "close"]].rename(columns={"close": "long_px"})
+    short_px = chain[chain["strike"] == short_strike][["timestamp_ist", "open", "high", "low", "close"]].rename(
+        columns={"open": "short_open", "high": "short_high", "low": "short_low", "close": "short_px"}
+    )
+    long_px = chain[chain["strike"] == long_strike][["timestamp_ist", "open", "high", "low", "close"]].rename(
+        columns={"open": "long_open", "high": "long_high", "low": "long_low", "close": "long_px"}
+    )
     return short_px.merge(long_px, on="timestamp_ist", how="inner").sort_values("timestamp_ist")
+
+
+def spread_mark(row: pd.Series, mode: str, slippage_per_unit: float) -> tuple[float, float]:
+    if mode == "open":
+        short_price = apply_slippage(float(row["short_open"]), "buy", slippage_per_unit)
+        long_price = apply_slippage(float(row["long_open"]), "sell", slippage_per_unit)
+    elif mode == "close":
+        short_price = apply_slippage(float(row["short_px"]), "buy", slippage_per_unit)
+        long_price = apply_slippage(float(row["long_px"]), "sell", slippage_per_unit)
+    elif mode == "adverse":
+        short_price = apply_slippage(float(row["short_high"]), "buy", slippage_per_unit)
+        long_price = apply_slippage(float(row["long_low"]), "sell", slippage_per_unit)
+    elif mode == "favorable":
+        short_price = apply_slippage(float(row["short_low"]), "buy", slippage_per_unit)
+        long_price = apply_slippage(float(row["long_high"]), "sell", slippage_per_unit)
+    else:
+        short_price = apply_slippage(float(row["short_px"]), "buy", slippage_per_unit)
+        long_price = apply_slippage(float(row["long_px"]), "sell", slippage_per_unit)
+    return short_price, long_price
+
+
+def debit_from_mark(row: pd.Series, mode: str) -> float:
+    if mode == "open":
+        return max(0.0, float(row["short_open"]) - float(row["long_open"]))
+    if mode == "close":
+        return max(0.0, float(row["short_px"]) - float(row["long_px"]))
+    if mode == "adverse":
+        return max(0.0, float(row["short_high"]) - float(row["long_low"]))
+    if mode == "favorable":
+        return max(0.0, float(row["short_low"]) - float(row["long_high"]))
+    raise ValueError(f"Unsupported debit mode: {mode}")
+
+
+def spread_mark_at_debit(row: pd.Series, debit: float, slippage_per_unit: float) -> tuple[float, float]:
+    open_short, open_long = spread_mark(row, "open", slippage_per_unit)
+    open_debit = max(0.0, open_short - open_long)
+    adjusted_short = max(0.0, open_short + (float(debit) - open_debit))
+    return adjusted_short, open_long
 
 
 def get_next_leg_credit(
@@ -552,8 +602,9 @@ def get_next_leg_credit(
     opt_type: str,
     args: argparse.Namespace,
 ) -> tuple[float | None, float | None, pd.Timestamp | None]:
-    short_entry_raw = get_price(chain, ts, short_strike, opt_type)
-    long_entry_raw = get_price(chain, ts, long_strike, opt_type)
+    # Neutral entry rule: use the next available 1-minute candle open for both legs.
+    short_entry_raw = get_price(chain, ts, short_strike, opt_type, "open")
+    long_entry_raw = get_price(chain, ts, long_strike, opt_type, "open")
     if short_entry_raw is None or long_entry_raw is None:
         return None, None, None
 
@@ -590,6 +641,10 @@ def resolve_credit_spread_setup(
     expiry: dt.date,
     args: argparse.Namespace,
 ) -> CreditSpreadSetup | None:
+    dte = (expiry - trade_date).days
+    if dte < int(getattr(args, "min_dte", 0)) or dte > int(getattr(args, "max_dte", 999)):
+        return None
+
     entry_start = pd.to_datetime(args.entry_start).time()
     entry_end = pd.to_datetime(args.entry_end).time()
     window = day_sig[(day_sig.index.time >= entry_start) & (day_sig.index.time <= entry_end)]
@@ -610,6 +665,9 @@ def resolve_credit_spread_setup(
             entry_ts = ts
             break
     if signal_row is None:
+        return None
+    side_mode = str(getattr(args, "credit_side_mode", "both") or "both").lower()
+    if side_mode != "both" and side != side_mode:
         return None
 
     spot_entry = float(signal_row["close"])
@@ -680,6 +738,12 @@ def simulate_credit_spread(chain: pd.DataFrame, setup: CreditSpreadSetup, args: 
     credit = short_entry - long_entry
     if credit <= 0:
         return trades
+    min_entry_credit = float(getattr(args, "min_entry_credit", 0.0) or 0.0)
+    max_entry_credit = float(getattr(args, "max_entry_credit", 0.0) or 0.0)
+    if credit < min_entry_credit:
+        return trades
+    if max_entry_credit > 0 and credit > max_entry_credit:
+        return trades
 
     executions = [
         {"ts": actual_entry_ts, "action": "sell", "price": short_entry, "qty": lot_size, "leg": "short"},
@@ -709,138 +773,146 @@ def simulate_credit_spread(chain: pd.DataFrame, setup: CreditSpreadSetup, args: 
 
     exit_reason = "time_exit"
     exit_row = px.iloc[-1]
-    cursor_idx = 0
-    while True:
+    exit_mark_mode = "open"
+    exit_debit_override: float | None = None
+    manual_exit_prices: tuple[float, float] | None = None
+    rows = list(px.iterrows())
+    idx = 0
+    while idx < len(rows):
+        row = rows[idx][1]
+        open_debit = debit_from_mark(row, "open")
+        favorable_debit = debit_from_mark(row, "favorable")
+        adverse_debit = debit_from_mark(row, "adverse")
+        close_debit = debit_from_mark(row, "close")
+
         target = args.profit_target_pct_credit * total_credit_collected
         stop = args.stop_loss_pct_credit * total_credit_collected
         roll_stop = args.roll_trigger_pct_credit * total_credit_collected
-        rolled_this_cycle = False
+        breakeven_trigger = args.breakeven_trigger_pct_credit * total_credit_collected
 
-        for idx in range(cursor_idx, len(px)):
-            row = px.iloc[idx]
-            spread_now_raw = float(row["short_px"] - row["long_px"])
-            spread_now = max(0.0, spread_now_raw)
-            open_gross_per_unit = realized_gross_per_unit + (current_credit - spread_now)
+        target_debit = max(0.0, current_credit + realized_gross_per_unit - target)
+        stop_debit = max(0.0, current_credit + realized_gross_per_unit + stop)
+        breakeven_debit = max(0.0, current_credit + realized_gross_per_unit)
 
-            if args.breakeven_trigger_pct_credit > 0 and open_gross_per_unit >= (
-                args.breakeven_trigger_pct_credit * total_credit_collected
-            ):
-                breakeven_armed = True
+        active_events: list[tuple[str, float]] = []
+        if breakeven_armed and adverse_debit >= breakeven_debit:
+            active_events.append(("breakeven_stop", breakeven_debit))
+        if adverse_debit >= stop_debit:
+            active_events.append(("stop_loss", stop_debit))
+        if favorable_debit <= target_debit:
+            active_events.append(("profit_target", target_debit))
 
-            if open_gross_per_unit >= target:
-                exit_row = row
-                exit_reason = "profit_target"
-                cursor_idx = idx
-                break
-
-            if breakeven_armed and open_gross_per_unit <= 0:
-                exit_row = row
-                exit_reason = "breakeven_stop"
-                cursor_idx = idx
-                break
-
-            if (
-                args.enable_roll
-                and roll_count < args.max_rolls
-                and open_gross_per_unit <= -roll_stop
-            ):
-                close_short = apply_slippage(float(row["short_px"]), "buy", args.slippage_per_unit)
-                close_long = apply_slippage(float(row["long_px"]), "sell", args.slippage_per_unit)
-                realized_gross_per_unit += current_credit - (close_short - close_long)
-                executions.extend(
-                    [
-                        {
-                            "ts": row["timestamp_ist"],
-                            "action": "buy",
-                            "price": close_short,
-                            "qty": lot_size,
-                            "leg": "short_close_roll",
-                        },
-                        {
-                            "ts": row["timestamp_ist"],
-                            "action": "sell",
-                            "price": close_long,
-                            "qty": lot_size,
-                            "leg": "long_close_roll",
-                        },
-                    ]
-                )
-
-                shift = args.roll_distance_strikes * STRIKE_STEP
-                if setup.side == "bull_put":
-                    next_short = current_short_strike - shift
-                    next_long = current_long_strike - shift
-                else:
-                    next_short = current_short_strike + shift
-                    next_long = current_long_strike + shift
-
-                next_short_entry, next_long_entry, next_ts = get_next_leg_credit(
-                    chain, row["timestamp_ist"], next_short, next_long, setup.option_type, args
-                )
-                if next_short_entry is None or next_long_entry is None or next_ts is None:
-                    exit_row = row
-                    exit_reason = "roll_unavailable"
-                    cursor_idx = idx
-                    break
-
-                next_credit = next_short_entry - next_long_entry
-                if next_credit <= 0:
-                    exit_row = row
-                    exit_reason = "roll_no_credit"
-                    cursor_idx = idx
-                    break
-
-                executions.extend(
-                    [
-                        {
-                            "ts": next_ts,
-                            "action": "sell",
-                            "price": next_short_entry,
-                            "qty": lot_size,
-                            "leg": "short_open_roll",
-                        },
-                        {
-                            "ts": next_ts,
-                            "action": "buy",
-                            "price": next_long_entry,
-                            "qty": lot_size,
-                            "leg": "long_open_roll",
-                        },
-                    ]
-                )
-                current_short_strike = next_short
-                current_long_strike = next_long
-                current_credit = next_credit
-                total_credit_collected += next_credit
-                roll_count += 1
-                rolled = True
-                rolled_this_cycle = True
-                px = build_leg_price_frame(
-                    spread[spread["timestamp_ist"] >= next_ts], current_short_strike, current_long_strike
-                )
-                cursor_idx = 0
-                if px.empty:
-                    exit_row = row
-                    exit_reason = "roll_empty_series"
-                break
-
-            if open_gross_per_unit <= -stop:
-                exit_row = row
-                exit_reason = "stop_loss"
-                cursor_idx = idx
-                break
-        else:
-            cursor_idx = len(px) - 1
-
-        if exit_reason != "time_exit" and not rolled_this_cycle:
+        if active_events:
+            active_events.sort(key=lambda item: (abs(item[1] - open_debit), 0 if item[0] != "profit_target" else 1))
+            exit_reason, exit_debit_override = active_events[0]
+            exit_row = row
+            exit_mark_mode = "trigger"
             break
-        if rolled_this_cycle:
-            continue
-        exit_row = px.iloc[-1]
-        break
 
-    short_exit = apply_slippage(float(exit_row["short_px"]), "buy", args.slippage_per_unit)
-    long_exit = apply_slippage(float(exit_row["long_px"]), "sell", args.slippage_per_unit)
+        close_gross_per_unit = realized_gross_per_unit + (current_credit - close_debit)
+        if args.breakeven_trigger_pct_credit > 0 and close_gross_per_unit >= breakeven_trigger:
+            breakeven_armed = True
+
+        if (
+            args.enable_roll
+            and roll_count < args.max_rolls
+            and close_gross_per_unit <= -roll_stop
+        ):
+            next_index = idx + 1
+            if next_index >= len(rows):
+                exit_row = row
+                exit_reason = "roll_unavailable"
+                exit_mark_mode = "close"
+                break
+
+            next_row = rows[next_index][1]
+            close_short, close_long = spread_mark(next_row, "open", args.slippage_per_unit)
+            shift = args.roll_distance_strikes * STRIKE_STEP
+            if setup.side == "bull_put":
+                next_short = current_short_strike - shift
+                next_long = current_long_strike - shift
+            else:
+                next_short = current_short_strike + shift
+                next_long = current_long_strike + shift
+
+            next_short_entry, next_long_entry, next_ts = get_next_leg_credit(
+                chain, next_row["timestamp_ist"], next_short, next_long, setup.option_type, args
+            )
+            if next_short_entry is None or next_long_entry is None or next_ts is None:
+                manual_exit_prices = (close_short, close_long)
+                exit_row = next_row
+                exit_reason = "roll_unavailable"
+                exit_mark_mode = "manual"
+                break
+
+            next_credit = next_short_entry - next_long_entry
+            if next_credit <= 0:
+                manual_exit_prices = (close_short, close_long)
+                exit_row = next_row
+                exit_reason = "roll_no_credit"
+                exit_mark_mode = "manual"
+                break
+
+            realized_gross_per_unit += current_credit - (close_short - close_long)
+            executions.extend(
+                [
+                    {
+                        "ts": next_row["timestamp_ist"],
+                        "action": "buy",
+                        "price": close_short,
+                        "qty": lot_size,
+                        "leg": "short_close_roll",
+                    },
+                    {
+                        "ts": next_row["timestamp_ist"],
+                        "action": "sell",
+                        "price": close_long,
+                        "qty": lot_size,
+                        "leg": "long_close_roll",
+                    },
+                    {
+                        "ts": next_ts,
+                        "action": "sell",
+                        "price": next_short_entry,
+                        "qty": lot_size,
+                        "leg": "short_open_roll",
+                    },
+                    {
+                        "ts": next_ts,
+                        "action": "buy",
+                        "price": next_long_entry,
+                        "qty": lot_size,
+                        "leg": "long_open_roll",
+                    },
+                ]
+            )
+            current_short_strike = next_short
+            current_long_strike = next_long
+            current_credit = next_credit
+            total_credit_collected += next_credit
+            roll_count += 1
+            rolled = True
+            breakeven_armed = False
+            px = build_leg_price_frame(
+                spread[spread["timestamp_ist"] >= next_ts], current_short_strike, current_long_strike
+            )
+            rows = list(px.iterrows())
+            if not rows:
+                exit_row = next_row
+                exit_reason = "roll_empty_series"
+                exit_mark_mode = "close"
+                break
+            idx = 0
+            continue
+
+        idx += 1
+
+    if manual_exit_prices is not None:
+        short_exit, long_exit = manual_exit_prices
+    elif exit_mark_mode == "trigger" and exit_debit_override is not None:
+        short_exit, long_exit = spread_mark_at_debit(exit_row, exit_debit_override, args.slippage_per_unit)
+    else:
+        short_exit, long_exit = spread_mark(exit_row, exit_mark_mode, args.slippage_per_unit)
     executions.extend(
         [
             {"ts": exit_row["timestamp_ist"], "action": "buy", "price": short_exit, "qty": lot_size, "leg": "short"},

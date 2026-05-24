@@ -255,7 +255,7 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
     trades: list[BuyTrade] = []
 
     for expiry in expiries:
-        if expiry < start or expiry > end:
+        if expiry < start:
             continue
         segment_start = start
         previous = [x for x in expiries if x < expiry]
@@ -313,7 +313,9 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
                 if (entry_row["timestamp_ist"] - stamp) > pd.Timedelta(minutes=2):
                     continue
 
-                entry_price = apply_slippage(float(entry_row["close"]), "buy", args.slippage_per_unit)
+                # Neutral entry rule: enter on the next available 1-minute
+                # option candle open after the completed signal bar.
+                entry_price = apply_slippage(float(entry_row["open"]), "buy", args.slippage_per_unit)
                 stop_price = entry_price * (1 - cfg.stop_loss_pct / 100)
                 partial_price = entry_price * (1 + cfg.partial_exit_pct / 100)
                 target_price = entry_price * (1 + cfg.full_target_pct / 100)
@@ -329,40 +331,59 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
                 partial_exit_price = 0.0
                 partial_exit_ts = None
 
-                for _, opt_row in series.iterrows():
+                series_rows = list(series.iterrows())
+                for row_index, (_, opt_row) in enumerate(series_rows):
+                    open_px = float(opt_row["open"])
                     bar_high = float(opt_row["high"])
                     bar_low = float(opt_row["low"])
 
+                    active_events: list[tuple[str, float]] = []
+                    if bar_low <= trailing_stop:
+                        active_events.append(("stop", trailing_stop))
+                    if not partial_taken and bar_high >= partial_price:
+                        active_events.append(("partial", partial_price))
+                    if bar_high >= target_price:
+                        active_events.append(("target", target_price))
+
+                    # If multiple resting orders are reachable in the same
+                    # candle, use the one closest to the candle open as a
+                    # neutral approximation of which likely triggered first.
+                    if active_events:
+                        active_events.sort(key=lambda item: (abs(item[1] - open_px), 0 if item[0] == "stop" else 1))
+                        for event_name, event_price in active_events:
+                            if event_name == "partial" and not partial_taken:
+                                partial_taken = True
+                                exit_qty_1 = lot_size // 2
+                                partial_exit_price = apply_slippage(event_price, "sell", args.slippage_per_unit)
+                                partial_exit_ts = opt_row["timestamp_ist"]
+                                continue
+                            if event_name == "stop":
+                                exit_row = opt_row
+                                exit_reason = "stop_loss" if trailing_stop < entry_price else "breakeven_stop"
+                                break
+                            if event_name == "target":
+                                exit_row = opt_row
+                                exit_reason = "full_target"
+                                break
+                        if exit_reason in {"stop_loss", "breakeven_stop", "full_target"}:
+                            break
+
+                    # A stop update from favorable movement only becomes active
+                    # on the next candle; otherwise same-candle sequencing is unknowable.
                     if bar_high >= change_sl_price:
                         trailing_stop = entry_price
-                    if not partial_taken and bar_high >= partial_price:
-                        partial_taken = True
-                        exit_qty_1 = lot_size // 2
-                        partial_exit_price = apply_slippage(partial_price, "sell", args.slippage_per_unit)
-                        partial_exit_ts = opt_row["timestamp_ist"]
 
-                    stop_hit = bar_low <= trailing_stop
-                    target_hit = bar_high >= target_price
                     adverse_time_hit = (
                         adverse_exit_minutes > 0
                         and opt_row["timestamp_ist"] >= adverse_exit_ts
                         and float(opt_row["close"]) <= entry_price
                     )
-                    if stop_hit and target_hit:
-                        # Conservative same-candle assumption: adverse move first.
-                        exit_row = opt_row
-                        exit_reason = "stop_loss" if trailing_stop < entry_price else "breakeven_stop"
-                        break
-                    if stop_hit:
-                        exit_row = opt_row
-                        exit_reason = "stop_loss" if trailing_stop < entry_price else "breakeven_stop"
-                        break
-                    if target_hit:
-                        exit_row = opt_row
-                        exit_reason = "full_target"
-                        break
                     if adverse_time_hit:
-                        exit_row = opt_row
+                        next_index = row_index + 1
+                        if next_index < len(series_rows):
+                            exit_row = series_rows[next_index][1]
+                        else:
+                            exit_row = opt_row
                         exit_reason = "adverse_time_exit"
                         break
 
@@ -370,8 +391,10 @@ def backtest(args: argparse.Namespace) -> list[BuyTrade]:
                     exit_price = apply_slippage(trailing_stop, "sell", args.slippage_per_unit)
                 elif exit_reason == "full_target":
                     exit_price = apply_slippage(target_price, "sell", args.slippage_per_unit)
+                elif exit_reason == "adverse_time_exit":
+                    exit_price = apply_slippage(float(exit_row["open"]), "sell", args.slippage_per_unit)
                 else:
-                    exit_price = apply_slippage(float(exit_row["close"]), "sell", args.slippage_per_unit)
+                    exit_price = apply_slippage(float(exit_row["open"]), "sell", args.slippage_per_unit)
                 remaining_qty = lot_size - exit_qty_1
                 gross_pnl_total = 0.0
                 executions = [

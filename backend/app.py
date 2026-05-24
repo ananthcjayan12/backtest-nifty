@@ -45,6 +45,8 @@ from backend.paths import (
 
 import backtest_intraday_credit_spread as bt
 import backtest_zlema_option_buy as zbuy
+import backtest_unbiased_iron_condor as unbiased_ic
+import research_option_selling_playbook as playbook
 import run_strategy_grid as grid
 import db_market_data as market_db
 from new_logic import rsi as indicator_rsi
@@ -276,8 +278,10 @@ def setting_slug(name: str) -> str:
 def build_backtest_args(payload: dict) -> argparse.Namespace:
     num_lots = max(1, int(payload.get("num_lots", 1)))
     lot_size = num_lots * bt.LOT_SIZE_NIFTY
+    strategy = str(payload.get("strategy", "credit_spread"))
+    default_data_dir = os.environ.get("DUCKDB_OPTIONS_DIR", "data/market_cache/options_full") if strategy == "real_options_iron_condor" else "data/processed/nifty_options_parquet"
     return argparse.Namespace(
-        data_dir=payload.get("data_dir", "data/processed/nifty_options_parquet"),
+        data_dir=payload.get("data_dir", default_data_dir),
         start_date=payload.get("start_date", "2024-10-01"),
         end_date=payload.get("end_date", "2026-03-24"),
         entry_start=payload.get("entry_start", "09:45"),
@@ -294,6 +298,11 @@ def build_backtest_args(payload: dict) -> argparse.Namespace:
         gst_rate=float(payload.get("gst_rate", 0.18)),
         slippage_per_unit=float(payload.get("slippage_per_unit", 0.5)),
         breakeven_trigger_pct_credit=float(payload.get("breakeven_trigger_pct_credit", 0.25)),
+        min_entry_credit=float(payload.get("min_entry_credit", 0.0)),
+        max_entry_credit=float(payload.get("max_entry_credit", 0.0)),
+        min_dte=int(payload.get("min_dte", 0)),
+        max_dte=int(payload.get("max_dte", 999)),
+        credit_side_mode=str(payload.get("credit_side_mode", "both")),
         enable_roll=to_bool(payload.get("enable_roll", False)),
         max_rolls=int(payload.get("max_rolls", 1)),
         roll_trigger_pct_credit=float(payload.get("roll_trigger_pct_credit", 0.75)),
@@ -305,6 +314,38 @@ def build_backtest_args(payload: dict) -> argparse.Namespace:
         expiry_day_mode=payload.get("expiry_day_mode", "all"),
         strike_selection=str(payload.get("strike_selection", "ITM")).upper(),
         strike_offset_points=int(payload.get("strike_offset_points", payload.get("itm_offset", 150))),
+        option_selling_name=payload.get("option_selling_name", "Iron Fly Defined Risk 09:45 Wing4"),
+        option_selling_kind=payload.get("option_selling_kind", "iron_fly"),
+        option_selling_entry_time=payload.get("option_selling_entry_time", "09:45"),
+        option_selling_exit_time=payload.get("option_selling_exit_time", "15:15"),
+        option_selling_wing=int(payload.get("option_selling_wing", 4)),
+        option_selling_short_otm=int(payload.get("option_selling_short_otm", 3)),
+        option_selling_long_otm=int(payload.get("option_selling_long_otm", 8)),
+        option_selling_target_pct=float(payload.get("option_selling_target_pct", 0.20)),
+        option_selling_stop_pct=float(payload.get("option_selling_stop_pct", 0.50)),
+        option_selling_min_dte=int(payload.get("option_selling_min_dte", 1)),
+        option_selling_max_dte=int(payload.get("option_selling_max_dte", 6)),
+        option_selling_min_credit=float(payload.get("option_selling_min_credit", 0.0)),
+        option_selling_max_credit=float(payload.get("option_selling_max_credit", 0.0)),
+        option_selling_benchmark_only=to_bool(payload.get("option_selling_benchmark_only", False)),
+        unbiased_ic_range_details_file=payload.get("unbiased_ic_range_details_file", "data/research/option_decay_range_details.csv"),
+        unbiased_ic_margin_per_lot=float(payload.get("unbiased_ic_margin_per_lot", 50_000.0)),
+        unbiased_ic_lot_size=int(payload.get("unbiased_ic_lot_size", 25)),
+        unbiased_ic_pricing_mode=str(payload.get("unbiased_ic_pricing_mode", "synthetic")),
+        unbiased_ic_short_call_distance_pct=float(payload.get("unbiased_ic_short_call_distance_pct", 0.6605694246883554)),
+        unbiased_ic_short_put_distance_pct=float(payload.get("unbiased_ic_short_put_distance_pct", 0.7134241900854658)),
+        unbiased_ic_long_call_distance_pct=float(payload.get("unbiased_ic_long_call_distance_pct", 1.3950761651423615)),
+        unbiased_ic_long_put_distance_pct=float(payload.get("unbiased_ic_long_put_distance_pct", 1.5133209178126474)),
+        unbiased_ic_spot_stop_upside_pct=float(payload.get("unbiased_ic_spot_stop_upside_pct", 0.773)),
+        unbiased_ic_spot_stop_downside_pct=float(payload.get("unbiased_ic_spot_stop_downside_pct", 0.909)),
+        unbiased_ic_gross_credit_pct=float(payload.get("unbiased_ic_gross_credit_pct", 0.50)),
+        unbiased_ic_wing_debit_pct=float(payload.get("unbiased_ic_wing_debit_pct", 0.08)),
+        unbiased_ic_spot_stop_loss_multiple=float(payload.get("unbiased_ic_spot_stop_loss_multiple", 2.0)),
+        unbiased_ic_vix_loss_multiple=float(payload.get("unbiased_ic_vix_loss_multiple", 0.75)),
+        unbiased_ic_vix_spike_pct=float(payload.get("unbiased_ic_vix_spike_pct", 3.0)),
+        unbiased_ic_friction_pct_per_side=float(payload.get("unbiased_ic_friction_pct_per_side", 0.02)),
+        compound_capital=to_bool(payload.get("compound_capital", False)),
+        vix_publication_lag_minutes=int(payload.get("vix_publication_lag_minutes", 1)),
         num_lots=num_lots,
         lot_size=lot_size,
         out_trades="",
@@ -339,11 +380,74 @@ def apply_strategy_payload(args: argparse.Namespace, payload: dict) -> argparse.
         payload.get("strike_offset_points", payload.get("itm_offset", getattr(args, "strike_offset_points", 150)))
     )
     args.itm_offset = int(payload.get("itm_offset", getattr(args, "itm_offset", 150)))
+    args.option_selling_name = payload.get("option_selling_name", getattr(args, "option_selling_name", "Iron Fly Defined Risk 09:45 Wing4"))
+    args.option_selling_kind = payload.get("option_selling_kind", getattr(args, "option_selling_kind", "iron_fly"))
+    args.option_selling_entry_time = payload.get("option_selling_entry_time", getattr(args, "option_selling_entry_time", "09:45"))
+    args.option_selling_exit_time = payload.get("option_selling_exit_time", getattr(args, "option_selling_exit_time", "15:15"))
+    args.option_selling_wing = int(payload.get("option_selling_wing", getattr(args, "option_selling_wing", 4)))
+    args.option_selling_short_otm = int(payload.get("option_selling_short_otm", getattr(args, "option_selling_short_otm", 3)))
+    args.option_selling_long_otm = int(payload.get("option_selling_long_otm", getattr(args, "option_selling_long_otm", 8)))
+    args.option_selling_target_pct = float(payload.get("option_selling_target_pct", getattr(args, "option_selling_target_pct", 0.20)))
+    args.option_selling_stop_pct = float(payload.get("option_selling_stop_pct", getattr(args, "option_selling_stop_pct", 0.50)))
+    args.option_selling_min_dte = int(payload.get("option_selling_min_dte", getattr(args, "option_selling_min_dte", 1)))
+    args.option_selling_max_dte = int(payload.get("option_selling_max_dte", getattr(args, "option_selling_max_dte", 6)))
+    args.option_selling_min_credit = float(payload.get("option_selling_min_credit", getattr(args, "option_selling_min_credit", 0.0)))
+    args.option_selling_max_credit = float(payload.get("option_selling_max_credit", getattr(args, "option_selling_max_credit", 0.0)))
+    args.option_selling_benchmark_only = to_bool(
+        payload.get("option_selling_benchmark_only", getattr(args, "option_selling_benchmark_only", False))
+    )
     args.stop_loss_pct = float(payload.get("stop_loss_pct", getattr(args, "stop_loss_pct", 15)))
     args.partial_exit_pct = float(payload.get("partial_exit_pct", getattr(args, "partial_exit_pct", 25)))
     args.full_target_pct = float(payload.get("full_target_pct", getattr(args, "full_target_pct", 55)))
     args.sl_change_pct = float(payload.get("sl_change_pct", getattr(args, "sl_change_pct", 27)))
     args.adverse_exit_minutes = int(payload.get("adverse_exit_minutes", getattr(args, "adverse_exit_minutes", 150)))
+    args.min_entry_credit = float(payload.get("min_entry_credit", getattr(args, "min_entry_credit", 0.0)))
+    args.max_entry_credit = float(payload.get("max_entry_credit", getattr(args, "max_entry_credit", 0.0)))
+    args.min_dte = int(payload.get("min_dte", getattr(args, "min_dte", 0)))
+    args.max_dte = int(payload.get("max_dte", getattr(args, "max_dte", 999)))
+    args.credit_side_mode = str(payload.get("credit_side_mode", getattr(args, "credit_side_mode", "both")))
+
+    # Weekly Multi-Regime Strategy Fields
+    args.short_target = float(payload.get("short_target", getattr(args, "short_target", 25.0)))
+    args.wing_distance_strikes = int(payload.get("wing_distance_strikes", getattr(args, "wing_distance_strikes", 10)))
+    args.vix_floor = float(payload.get("vix_floor", getattr(args, "vix_floor", 11.5)))
+    args.bull_strategy = str(payload.get("bull_strategy", getattr(args, "bull_strategy", "put_spread")))
+    args.bear_strategy = str(payload.get("bear_strategy", getattr(args, "bear_strategy", "none")))
+    args.consolidation_strategy = str(payload.get("consolidation_strategy", getattr(args, "consolidation_strategy", "iron_condor")))
+    args.profit_target_pct = float(payload.get("profit_target_pct", getattr(args, "profit_target_pct", 0.70)))
+    args.vix_file = str(payload.get("vix_file", getattr(args, "vix_file", "data/Indiavix/INDIA VIX_5minute.csv")))
+    args.unbiased_ic_range_details_file = str(
+        payload.get("unbiased_ic_range_details_file", getattr(args, "unbiased_ic_range_details_file", "data/research/option_decay_range_details.csv"))
+    )
+    args.unbiased_ic_margin_per_lot = float(payload.get("unbiased_ic_margin_per_lot", getattr(args, "unbiased_ic_margin_per_lot", 50_000.0)))
+    args.unbiased_ic_lot_size = int(payload.get("unbiased_ic_lot_size", getattr(args, "unbiased_ic_lot_size", 25)))
+    args.unbiased_ic_pricing_mode = str(payload.get("unbiased_ic_pricing_mode", getattr(args, "unbiased_ic_pricing_mode", "synthetic")))
+    if args.strategy == "real_options_iron_condor":
+        args.unbiased_ic_pricing_mode = "options"
+        if not payload.get("data_dir") or payload.get("data_dir") == "data/processed/nifty_options_parquet":
+            args.data_dir = os.environ.get("DUCKDB_OPTIONS_DIR", "data/market_cache/options_full")
+    args.pricing_mode = args.unbiased_ic_pricing_mode
+    args.short_call_distance_pct = float(
+        payload.get("unbiased_ic_short_call_distance_pct", getattr(args, "unbiased_ic_short_call_distance_pct", 0.6605694246883554))
+    )
+    args.short_put_distance_pct = float(
+        payload.get("unbiased_ic_short_put_distance_pct", getattr(args, "unbiased_ic_short_put_distance_pct", 0.7134241900854658))
+    )
+    args.long_call_distance_pct = float(
+        payload.get("unbiased_ic_long_call_distance_pct", getattr(args, "unbiased_ic_long_call_distance_pct", 1.3950761651423615))
+    )
+    args.long_put_distance_pct = float(
+        payload.get("unbiased_ic_long_put_distance_pct", getattr(args, "unbiased_ic_long_put_distance_pct", 1.5133209178126474))
+    )
+    args.spot_stop_upside_pct = float(payload.get("unbiased_ic_spot_stop_upside_pct", getattr(args, "unbiased_ic_spot_stop_upside_pct", 0.773)))
+    args.spot_stop_downside_pct = float(payload.get("unbiased_ic_spot_stop_downside_pct", getattr(args, "unbiased_ic_spot_stop_downside_pct", 0.909)))
+    args.gross_strangle_credit_pct = float(payload.get("unbiased_ic_gross_credit_pct", getattr(args, "unbiased_ic_gross_credit_pct", 0.50)))
+    args.insurance_wing_debit_pct = float(payload.get("unbiased_ic_wing_debit_pct", getattr(args, "unbiased_ic_wing_debit_pct", 0.08)))
+    args.spot_stop_loss_multiple = float(payload.get("unbiased_ic_spot_stop_loss_multiple", getattr(args, "unbiased_ic_spot_stop_loss_multiple", 2.0)))
+    args.vix_circuit_loss_multiple = float(payload.get("unbiased_ic_vix_loss_multiple", getattr(args, "unbiased_ic_vix_loss_multiple", 0.75)))
+    args.vix_circuit_spike_pct = float(payload.get("unbiased_ic_vix_spike_pct", getattr(args, "unbiased_ic_vix_spike_pct", 3.0)))
+    args.friction_pct_per_side = float(payload.get("unbiased_ic_friction_pct_per_side", getattr(args, "unbiased_ic_friction_pct_per_side", 0.02)))
+    args.vix_publication_lag_minutes = int(payload.get("vix_publication_lag_minutes", getattr(args, "vix_publication_lag_minutes", 1)))
     return args
 
 
@@ -612,7 +716,28 @@ def create_backtest_run_id(prefix: str = "run") -> str:
 
 
 def build_backtest_response(args: argparse.Namespace, trades: list, payload: dict) -> dict:
-    summary = bt.summarize(trades)
+    if trades and isinstance(trades[0], dict):
+        df = pd.DataFrame(trades)
+        wins = int((df["pnl_lot"] > 0).sum()) if "pnl_lot" in df else 0
+        month_pnl = pd.Series(dtype=float)
+        if "trade_date" in df and "pnl_lot" in df:
+            monthly = df.copy()
+            monthly["month"] = pd.to_datetime(monthly["trade_date"]).dt.to_period("M")
+            month_pnl = monthly.groupby("month")["pnl_lot"].sum()
+        summary = {
+            "trades": int(len(df)),
+            "win_rate": float(wins / len(df)) if len(df) else 0.0,
+            "total_pnl_lot": float(df["pnl_lot"].sum()) if "pnl_lot" in df else 0.0,
+            "avg_pnl_lot_per_trade": float(df["pnl_lot"].mean()) if "pnl_lot" in df and len(df) else 0.0,
+            "best_trade_lot": float(df["pnl_lot"].max()) if "pnl_lot" in df and len(df) else 0.0,
+            "worst_trade_lot": float(df["pnl_lot"].min()) if "pnl_lot" in df and len(df) else 0.0,
+            "months": int(len(month_pnl)),
+            "avg_monthly_pnl_lot": float(month_pnl.mean()) if len(month_pnl) else 0.0,
+            "profitable_months": int((month_pnl > 0).sum()) if len(month_pnl) else 0,
+            "monthly_pnl": {str(k): float(v) for k, v in month_pnl.items()},
+        }
+    else:
+        summary = bt.summarize(trades)
     details = serialize_trades(trades, lot_size=int(args.lot_size), limit=int(payload.get("preview_limit", 300)))
     return {
         "params": vars(args),
@@ -624,13 +749,34 @@ def build_backtest_response(args: argparse.Namespace, trades: list, payload: dic
 
 def resolve_backtest_data_paths(args: argparse.Namespace) -> None:
     if not Path(args.data_dir).exists():
-        import_data_dir = Path("/app/import_data/processed/nifty_options_parquet")
-        if import_data_dir.exists():
-            args.data_dir = str(import_data_dir)
+        candidate_values = [
+            os.environ.get("DUCKDB_OPTIONS_DIR", ""),
+            "/app/data/market_cache/options_full",
+            "/app/import_data/processed/nifty_options_parquet",
+        ]
+        for candidate_value in candidate_values:
+            if not candidate_value:
+                continue
+            candidate = Path(candidate_value)
+            if candidate.exists():
+                args.data_dir = str(candidate)
+                break
     if not Path(args.spot_file).exists():
-        import_spot_file = Path("/app/import_data/processed/nifty_spot_1min.parquet")
-        if import_spot_file.exists():
-            args.spot_file = str(import_spot_file)
+        for candidate_value in [
+            os.environ.get("DUCKDB_SPOT_FILE", ""),
+            "/app/data/market_cache/spot/nifty_spot_1min.parquet",
+            "/app/import_data/processed/nifty_spot_1min.parquet",
+        ]:
+            if not candidate_value:
+                continue
+            candidate = Path(candidate_value)
+            if candidate.exists():
+                args.spot_file = str(candidate)
+                break
+    if hasattr(args, "vix_file") and not Path(args.vix_file).exists():
+        import_vix_file = Path("/app/import_data/Indiavix/INDIA VIX_5minute.csv")
+        if import_vix_file.exists():
+            args.vix_file = str(import_vix_file)
 
 
 def read_spot_ohlc(spot_file: Path, start: dt.date, end: dt.date) -> pd.DataFrame:
@@ -911,10 +1057,92 @@ def run_r2_job(job_id: str, command: str, date_from: str | None, date_to: str | 
         update_r2_job(job_id, status="failed", error=str(exc), finished_at=now_ist(), message=f"{command} failed.")
 
 def run_backtest(args: argparse.Namespace, loader: BacktestDataLoader | None = None):
+    if getattr(args, "strategy", "credit_spread") in {"unbiased_iron_condor", "real_options_iron_condor"}:
+        resolve_backtest_data_paths(args)
+        args.db_backtest_export = {
+            "source": "parquet",
+            "enabled": True,
+            "mode": "real_options_iron_condor" if args.strategy == "real_options_iron_condor" else "unbiased_iron_condor",
+            "data_dir": args.data_dir,
+        }
+        return unbiased_ic.backtest(args)
+    if getattr(args, "strategy", "credit_spread") == "weekly_multi_regime":
+        import backtest_weekly_multi_regime as weekly
+        resolve_backtest_data_paths(args)
+        args.db_backtest_export = {"source": "parquet", "enabled": True, "mode": "weekly_multi_regime"}
+        return weekly.run_weekly_backtest(args)
     if getattr(args, "strategy", "credit_spread") == "zlema_buy":
         resolve_backtest_data_paths(args)
         args.db_backtest_export = {"source": "parquet", "enabled": True, "mode": "fast_pyarrow"}
         return zbuy.backtest(args)
+    if getattr(args, "strategy", "credit_spread") == "option_selling_playbook":
+        resolve_backtest_data_paths(args)
+        args.db_backtest_export = {"source": "parquet", "enabled": True, "mode": "option_selling_playbook"}
+        start_date = dt.date.fromisoformat(args.start_date)
+        end_date = dt.date.fromisoformat(args.end_date)
+        strategy_spec = {
+            "name": str(getattr(args, "option_selling_name", "Iron Fly Defined Risk 09:45 Wing4")),
+            "kind": str(getattr(args, "option_selling_kind", "iron_fly")),
+            "entry_time": str(getattr(args, "option_selling_entry_time", "09:45")),
+            "exit_time": str(getattr(args, "option_selling_exit_time", "15:15")),
+            "wing": int(getattr(args, "option_selling_wing", 4)),
+            "short_otm": int(getattr(args, "option_selling_short_otm", 3)),
+            "long_otm": int(getattr(args, "option_selling_long_otm", 8)),
+            "target_pct": float(getattr(args, "option_selling_target_pct", 0.20)),
+            "stop_pct": float(getattr(args, "option_selling_stop_pct", 0.50)),
+            "min_dte": int(getattr(args, "option_selling_min_dte", 1)),
+            "max_dte": int(getattr(args, "option_selling_max_dte", 6)),
+            "min_credit": float(getattr(args, "option_selling_min_credit", 0.0)),
+            "max_credit": float(getattr(args, "option_selling_max_credit", 0.0)),
+            "benchmark_only": bool(getattr(args, "option_selling_benchmark_only", False)),
+        }
+        with bt.FastParquetBacktestDataLoader(args) as fast_loader:
+            spot = fast_loader.load_spot(start_date, end_date)
+            raw_rows = playbook.run_strategy(fast_loader, spot, start_date, end_date, strategy_spec, args)
+        lot_size = max(1, int(getattr(args, "lot_size", bt.LOT_SIZE_NIFTY)))
+        normalized: list[dict] = []
+        for row in raw_rows:
+            legs = row.get("legs") or []
+            short_strikes = [int(leg["strike"]) for leg in legs if str(leg.get("pos")) == "short" and str(leg.get("strike", "")).isdigit()]
+            long_strikes = [int(leg["strike"]) for leg in legs if str(leg.get("pos")) == "long" and str(leg.get("strike", "")).isdigit()]
+            short_strike = short_strikes[0] if short_strikes else 0
+            long_strike = long_strikes[0] if long_strikes else 0
+            total_charges = float(row.get("charges", 0.0) or 0.0)
+            pnl_lot = float(row.get("pnl", 0.0) or 0.0)
+            gross_per_unit = float(row.get("gross_per_unit", 0.0) or 0.0)
+            normalized.append(
+                {
+                    "trade_date": row.get("date"),
+                    "side": str(row.get("kind", "option_selling")).upper(),
+                    "entry_time": row.get("entry"),
+                    "exit_time": row.get("exit"),
+                    "expiry": row.get("expiry"),
+                    "spot_entry": float(row.get("spot", 0.0) or 0.0),
+                    "short_strike": short_strike,
+                    "long_strike": long_strike,
+                    "short_entry": 0.0,
+                    "long_entry": 0.0,
+                    "short_exit": 0.0,
+                    "long_exit": 0.0,
+                    "credit": float(row.get("credit", 0.0) or 0.0),
+                    "gross_pnl_per_unit": gross_per_unit,
+                    "charges_per_unit": total_charges / lot_size if lot_size else 0.0,
+                    "brokerage_total": 0.0,
+                    "stt_total": 0.0,
+                    "exchange_txn_total": 0.0,
+                    "sebi_total": 0.0,
+                    "stamp_total": 0.0,
+                    "gst_total": 0.0,
+                    "total_charges": total_charges,
+                    "pnl_per_unit": gross_per_unit - (total_charges / lot_size if lot_size else 0.0),
+                    "pnl_lot": pnl_lot,
+                    "exit_reason": row.get("reason", "time_exit"),
+                    "rolled": False,
+                    "roll_count": 0,
+                    "breakeven_armed": False,
+                }
+            )
+        return normalized
 
     fast_credit_enabled = os.environ.get("BACKTEST_CREDIT_FAST_PARQUET", "true").lower() not in {"0", "false", "no"}
     if fast_credit_enabled:
@@ -941,6 +1169,8 @@ def run_backtest(args: argparse.Namespace, loader: BacktestDataLoader | None = N
 
 
 def estimate_trade_capital(trade: dict, lot_size: int) -> float:
+    if trade.get("margin_required") is not None:
+        return float(trade.get("margin_required", 0.0) or 0.0)
     side = str(trade.get("side", ""))
     charges = float(trade.get("total_charges", 0.0) or 0.0)
     if side.startswith("long_"):
@@ -953,7 +1183,7 @@ def estimate_trade_capital(trade: dict, lot_size: int) -> float:
 
 
 def serialize_trades(trades: list[bt.Trade], lot_size: int, limit: int = 500) -> dict:
-    trade_dicts = [t.__dict__ for t in trades]
+    trade_dicts = [t if isinstance(t, dict) else t.__dict__ for t in trades]
     df = pd.DataFrame(trade_dicts) if trade_dicts else pd.DataFrame()
     exit_reason_counts = Counter()
     monthly = []

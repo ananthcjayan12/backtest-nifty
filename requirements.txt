@@ -12,3 +12,4 @@ alembic==1.17.2
 cryptography==46.0.3
 duckdb==1.4.2
 boto3==1.40.67
+matplotlib==3.10.9

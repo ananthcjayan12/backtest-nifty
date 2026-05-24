@@ -51,6 +51,45 @@ const defaults = {
   sl_change_pct: 27,
   adverse_exit_minutes: 150,
   preview_limit: 600,
+  option_selling_name: "Iron Fly Defined Risk 09:45 Wing4",
+  option_selling_kind: "iron_fly",
+  option_selling_entry_time: "09:45",
+  option_selling_exit_time: "15:15",
+  option_selling_wing: 4,
+  option_selling_short_otm: 3,
+  option_selling_long_otm: 8,
+  option_selling_target_pct: 0.2,
+  option_selling_stop_pct: 0.5,
+  option_selling_min_dte: 1,
+  option_selling_max_dte: 6,
+  option_selling_min_credit: 0,
+  option_selling_max_credit: 0,
+  option_selling_benchmark_only: false,
+  short_target: 25,
+  wing_distance_strikes: 10,
+  vix_floor: 11.5,
+  bull_strategy: "put_spread",
+  bear_strategy: "none",
+  consolidation_strategy: "iron_condor",
+  profit_target_pct: 0.7,
+  vix_file: "data/Indiavix/INDIA VIX_5minute.csv",
+  unbiased_ic_range_details_file: "data/research/option_decay_range_details.csv",
+  unbiased_ic_margin_per_lot: 50000,
+  unbiased_ic_lot_size: 25,
+  unbiased_ic_pricing_mode: "synthetic",
+  unbiased_ic_short_call_distance_pct: 0.6605694246883554,
+  unbiased_ic_short_put_distance_pct: 0.7134241900854658,
+  unbiased_ic_long_call_distance_pct: 1.3950761651423615,
+  unbiased_ic_long_put_distance_pct: 1.5133209178126474,
+  unbiased_ic_spot_stop_upside_pct: 0.773,
+  unbiased_ic_spot_stop_downside_pct: 0.909,
+  unbiased_ic_gross_credit_pct: 0.5,
+  unbiased_ic_wing_debit_pct: 0.08,
+  unbiased_ic_spot_stop_loss_multiple: 2,
+  unbiased_ic_vix_loss_multiple: 0.75,
+  unbiased_ic_vix_spike_pct: 3,
+  unbiased_ic_friction_pct_per_side: 0.02,
+  vix_publication_lag_minutes: 1,
 };
 
 const defaultR2Form = { command: "list-missing", dry_run: true, date_from: "", date_to: "" };
@@ -476,6 +515,9 @@ export default function App() {
   const [runtimeMessage, setRuntimeMessage] = useState("");
 
   const isZlemaBuy = form.strategy === "zlema_buy";
+  const isOptionSellingPlaybook = form.strategy === "option_selling_playbook";
+  const isWeeklyMultiRegime = form.strategy === "weekly_multi_regime";
+  const isRealOptionsIronCondor = form.strategy === "real_options_iron_condor";
   const summary = result?.summary || {};
   const runtime = runtimeBundle?.runtime || {};
   const runtimeSnapshot = runtimeBundle?.snapshot || {};
@@ -912,6 +954,10 @@ function BacktestPage({
   runAllLoading,
   summary,
 }) {
+  const isOptionSellingPlaybook = form.strategy === "option_selling_playbook";
+  const isWeeklyMultiRegime = form.strategy === "weekly_multi_regime";
+  const isRealOptionsIronCondor = form.strategy === "real_options_iron_condor";
+  const isUnbiasedIronCondor = form.strategy === "unbiased_iron_condor" || isRealOptionsIronCondor;
   const combined = runAllResult?.combined || {};
   const strategies = runAllResult?.strategies || {};
   const [selectedTrade, setSelectedTrade] = useState(null);
@@ -968,9 +1014,25 @@ function BacktestPage({
             <span>strategy universe</span>
           </div>
           <div className="field-grid three-cols">
-            <SelectField label="Strategy" value={form.strategy} onChange={(v) => setKey(setForm, "strategy", v)}>
+            <SelectField
+              label="Strategy"
+              value={form.strategy}
+              onChange={(v) =>
+                setForm((prev) => ({
+                  ...prev,
+                  strategy: v,
+                  ...(v === "real_options_iron_condor"
+                    ? { data_dir: "data/market_cache/options_full", unbiased_ic_pricing_mode: "options" }
+                    : {}),
+                }))
+              }
+            >
               <option value="credit_spread">Credit Spread Seller</option>
               <option value="zlema_buy">ZLEMA Option Buyer</option>
+              <option value="option_selling_playbook">Option Selling Playbook</option>
+              <option value="weekly_multi_regime">Weekly Multi-Regime Seller</option>
+              <option value="unbiased_iron_condor">Unbiased Iron Condor</option>
+              <option value="real_options_iron_condor">Real Options Iron Condor</option>
             </SelectField>
             <Field label="Start Date" type="date" value={form.start_date} onChange={(v) => setKey(setForm, "start_date", v)} />
             <Field label="End Date" type="date" value={form.end_date} onChange={(v) => setKey(setForm, "end_date", v)} />
@@ -990,7 +1052,7 @@ function BacktestPage({
 
         <section className="panel">
           <div className="panel-title">
-            <h3>{isZlemaBuy ? "ZLEMA Rules" : "Spread Rules"}</h3>
+            <h3>{isZlemaBuy ? "ZLEMA Rules" : isOptionSellingPlaybook ? "Playbook Rules" : isWeeklyMultiRegime ? "Weekly Multi-Regime Rules" : isUnbiasedIronCondor ? "Unbiased IC Rules" : "Spread Rules"}</h3>
             <span>entry design</span>
           </div>
           <div className="field-grid three-cols">
@@ -1026,6 +1088,67 @@ function BacktestPage({
                   <option value="false">Disabled</option>
                 </SelectField>
               </>
+            ) : isOptionSellingPlaybook ? (
+              <>
+                <SelectField label="Structure" value={form.option_selling_kind} onChange={(v) => setKey(setForm, "option_selling_kind", v)}>
+                  <option value="iron_fly">Iron Fly (Defined Risk)</option>
+                  <option value="iron_condor">Iron Condor (Defined Risk)</option>
+                  <option value="short_straddle">Short Straddle (Benchmark)</option>
+                  <option value="short_strangle">Short Strangle (Benchmark)</option>
+                </SelectField>
+                <Field label="Entry Time" value={form.option_selling_entry_time} onChange={(v) => setKey(setForm, "option_selling_entry_time", v)} />
+                <Field label="Exit Time" value={form.option_selling_exit_time} onChange={(v) => setKey(setForm, "option_selling_exit_time", v)} />
+                <Field label="Wing (strikes)" value={form.option_selling_wing} onChange={(v) => setKey(setForm, "option_selling_wing", v)} />
+                <Field label="Short OTM" value={form.option_selling_short_otm} onChange={(v) => setKey(setForm, "option_selling_short_otm", v)} />
+                <Field label="Long OTM" value={form.option_selling_long_otm} onChange={(v) => setKey(setForm, "option_selling_long_otm", v)} />
+                <Field label="Min DTE" value={form.option_selling_min_dte} onChange={(v) => setKey(setForm, "option_selling_min_dte", v)} />
+                <Field label="Max DTE" value={form.option_selling_max_dte} onChange={(v) => setKey(setForm, "option_selling_max_dte", v)} />
+                <Field label="Min Credit" value={form.option_selling_min_credit} onChange={(v) => setKey(setForm, "option_selling_min_credit", v)} />
+                <Field label="Max Credit (0=off)" value={form.option_selling_max_credit} onChange={(v) => setKey(setForm, "option_selling_max_credit", v)} />
+              </>
+            ) : isWeeklyMultiRegime ? (
+              <>
+                <Field label="Short target premium" value={form.short_target} onChange={(v) => setKey(setForm, "short_target", v)} />
+                <Field label="Wing distance (strikes)" value={form.wing_distance_strikes} onChange={(v) => setKey(setForm, "wing_distance_strikes", v)} />
+                <Field label="VIX threshold floor" value={form.vix_floor} onChange={(v) => setKey(setForm, "vix_floor", v)} />
+                <SelectField label="Bull Strategy" value={form.bull_strategy} onChange={(v) => setKey(setForm, "bull_strategy", v)}>
+                  <option value="put_spread">Put Credit Spread</option>
+                  <option value="iron_condor">Iron Condor</option>
+                  <option value="none">None (Cash)</option>
+                </SelectField>
+                <SelectField label="Bear Strategy" value={form.bear_strategy} onChange={(v) => setKey(setForm, "bear_strategy", v)}>
+                  <option value="call_spread">Call Credit Spread</option>
+                  <option value="iron_condor">Iron Condor</option>
+                  <option value="none">None (Cash)</option>
+                </SelectField>
+                <SelectField label="Consolidation Strategy" value={form.consolidation_strategy} onChange={(v) => setKey(setForm, "consolidation_strategy", v)}>
+                  <option value="iron_condor">Iron Condor</option>
+                  <option value="put_spread">Put Credit Spread</option>
+                  <option value="call_spread">Call Credit Spread</option>
+                  <option value="none">None (Cash)</option>
+                </SelectField>
+              </>
+            ) : isUnbiasedIronCondor ? (
+              <>
+                {isRealOptionsIronCondor ? (
+                  <Field label="Options Dir" value={form.data_dir} onChange={(v) => setKey(setForm, "data_dir", v)} />
+                ) : (
+                  <SelectField label="Pricing Mode" value={form.unbiased_ic_pricing_mode} onChange={(v) => setKey(setForm, "unbiased_ic_pricing_mode", v)}>
+                    <option value="synthetic">Synthetic Proxy</option>
+                    <option value="options">Existing Options Data</option>
+                  </SelectField>
+                )}
+                <Field label="Range Details CSV" value={form.unbiased_ic_range_details_file} onChange={(v) => setKey(setForm, "unbiased_ic_range_details_file", v)} />
+                <Field label="VIX File" value={form.vix_file} onChange={(v) => setKey(setForm, "vix_file", v)} />
+                <Field label="VIX Lag Min" value={form.vix_publication_lag_minutes} onChange={(v) => setKey(setForm, "vix_publication_lag_minutes", v)} />
+                <Field label="Short Call Dist %" value={form.unbiased_ic_short_call_distance_pct} onChange={(v) => setKey(setForm, "unbiased_ic_short_call_distance_pct", v)} />
+                <Field label="Short Put Dist %" value={form.unbiased_ic_short_put_distance_pct} onChange={(v) => setKey(setForm, "unbiased_ic_short_put_distance_pct", v)} />
+                <Field label="Long Call Dist %" value={form.unbiased_ic_long_call_distance_pct} onChange={(v) => setKey(setForm, "unbiased_ic_long_call_distance_pct", v)} />
+                <Field label="Long Put Dist %" value={form.unbiased_ic_long_put_distance_pct} onChange={(v) => setKey(setForm, "unbiased_ic_long_put_distance_pct", v)} />
+                <Field label="Spot Stop Up %" value={form.unbiased_ic_spot_stop_upside_pct} onChange={(v) => setKey(setForm, "unbiased_ic_spot_stop_upside_pct", v)} />
+                <Field label="Spot Stop Down %" value={form.unbiased_ic_spot_stop_downside_pct} onChange={(v) => setKey(setForm, "unbiased_ic_spot_stop_downside_pct", v)} />
+                <Field label="VIX Spike Stop %" value={form.unbiased_ic_vix_spike_pct} onChange={(v) => setKey(setForm, "unbiased_ic_vix_spike_pct", v)} />
+              </>
             ) : (
               <>
                 <Field label="Entry From" value={form.entry_start} onChange={(v) => setKey(setForm, "entry_start", v)} />
@@ -1051,19 +1174,32 @@ function BacktestPage({
           <div className="field-grid three-cols">
             <Field
               label="Target"
-              value={isZlemaBuy ? form.full_target_pct : form.profit_target_pct_credit}
-              onChange={(v) => setKey(setForm, isZlemaBuy ? "full_target_pct" : "profit_target_pct_credit", v)}
+              value={isZlemaBuy ? form.full_target_pct : isOptionSellingPlaybook ? form.option_selling_target_pct : isWeeklyMultiRegime ? form.profit_target_pct : isUnbiasedIronCondor ? form.unbiased_ic_gross_credit_pct : form.profit_target_pct_credit}
+              onChange={(v) =>
+                setKey(setForm, isZlemaBuy ? "full_target_pct" : isOptionSellingPlaybook ? "option_selling_target_pct" : isWeeklyMultiRegime ? "profit_target_pct" : isUnbiasedIronCondor ? "unbiased_ic_gross_credit_pct" : "profit_target_pct_credit", v)
+              }
             />
             <Field
               label="Stop"
-              value={isZlemaBuy ? form.stop_loss_pct : form.stop_loss_pct_credit}
-              onChange={(v) => setKey(setForm, isZlemaBuy ? "stop_loss_pct" : "stop_loss_pct_credit", v)}
+              value={isZlemaBuy ? form.stop_loss_pct : isOptionSellingPlaybook ? form.option_selling_stop_pct : isUnbiasedIronCondor ? form.unbiased_ic_spot_stop_loss_multiple : form.stop_loss_pct_credit}
+              onChange={(v) =>
+                setKey(setForm, isZlemaBuy ? "stop_loss_pct" : isOptionSellingPlaybook ? "option_selling_stop_pct" : isUnbiasedIronCondor ? "unbiased_ic_spot_stop_loss_multiple" : "stop_loss_pct_credit", v)
+              }
             />
             {isZlemaBuy ? (
               <>
                 <Field label="Partial Exit %" value={form.partial_exit_pct} onChange={(v) => setKey(setForm, "partial_exit_pct", v)} />
                 <Field label="Move SL After %" value={form.sl_change_pct} onChange={(v) => setKey(setForm, "sl_change_pct", v)} />
                 <Field label="Adverse Exit Min" value={form.adverse_exit_minutes} onChange={(v) => setKey(setForm, "adverse_exit_minutes", v)} />
+              </>
+            ) : null}
+            {isUnbiasedIronCondor ? (
+              <>
+                <Field label="Wing Debit %" value={form.unbiased_ic_wing_debit_pct} onChange={(v) => setKey(setForm, "unbiased_ic_wing_debit_pct", v)} />
+                <Field label="VIX Loss Mult" value={form.unbiased_ic_vix_loss_multiple} onChange={(v) => setKey(setForm, "unbiased_ic_vix_loss_multiple", v)} />
+                <Field label="Friction/Side %" value={form.unbiased_ic_friction_pct_per_side} onChange={(v) => setKey(setForm, "unbiased_ic_friction_pct_per_side", v)} />
+                <Field label="Margin/Lot" value={form.unbiased_ic_margin_per_lot} onChange={(v) => setKey(setForm, "unbiased_ic_margin_per_lot", v)} />
+                <Field label="Nifty Lot Size" value={form.unbiased_ic_lot_size} onChange={(v) => setKey(setForm, "unbiased_ic_lot_size", v)} />
               </>
             ) : null}
             <Field label="Slippage" value={form.slippage_per_unit} onChange={(v) => setKey(setForm, "slippage_per_unit", v)} />
@@ -1093,7 +1229,19 @@ function BacktestPage({
         <div className="analysis-header">
           <div>
             <p>Strategy Analytics</p>
-            <h2>{result?.params?.strategy === "zlema_buy" ? "ZLEMA option buying report" : "Credit spread report"}</h2>
+            <h2>
+              {result?.params?.strategy === "zlema_buy"
+                ? "ZLEMA option buying report"
+                : result?.params?.strategy === "option_selling_playbook"
+                ? "Option selling playbook report"
+                : result?.params?.strategy === "weekly_multi_regime"
+                ? "Weekly Multi-Regime seller report"
+                : result?.params?.strategy === "unbiased_iron_condor"
+                ? "Unbiased Iron Condor report"
+                : result?.params?.strategy === "real_options_iron_condor"
+                ? "Real Options Iron Condor report"
+                : "Credit spread report"}
+            </h2>
           </div>
           <span>{result ? `${result.trades_total} trades` : "Ready"}</span>
         </div>

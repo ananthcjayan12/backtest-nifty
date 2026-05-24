@@ -23,5 +23,6 @@ services:
       - ./data/live_bot:/app/data/live_bot
       - ./data/strategy_settings:/app/data/strategy_settings
       - ./data/processed:/app/import_data/processed:ro
+      - ./data/Indiavix:/app/import_data/Indiavix:ro
       - app_data:/app/data
     command: sh -c "gunicorn --reload --bind 0.0.0.0:${PORT:-5000} --workers 1 --threads ${WEB_THREADS:-4} --timeout ${WEB_TIMEOUT:-120} backend.app:app"
